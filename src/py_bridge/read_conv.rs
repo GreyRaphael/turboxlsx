@@ -87,7 +87,7 @@ fn rows_to_py_list<'py>(
         for cell in &row.cells {
             row_objs.push(cell_to_py(py, cell, sst, &mut cache)?);
         }
-        py_rows.push(PyList::new(py, &row_objs)?);
+        py_rows.push(PyList::new(py, row_objs.drain(..))?);
     }
     PyList::new(py, py_rows)
 }
@@ -304,7 +304,7 @@ impl PySheetReader {
                 let cell = row.cells.get(c).unwrap_or(&ParsedCell::Empty);
                 col_objs.push(cell_to_py(py, cell, sst, &mut cache)?);
             }
-            dict.set_item(col_name, PyList::new(py, &col_objs)?)?;
+            dict.set_item(col_name, PyList::new(py, col_objs.drain(..))?)?;
         }
         Ok(dict)
     }

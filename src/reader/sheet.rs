@@ -315,12 +315,14 @@ impl SheetScanner {
                 continue;
             }
 
-            let col_idx = find_attr(tag, b"r")
+            let is_self_closing = tag.ends_with(b"/");
+            let attrs = parse_cell_attrs(tag);
+            let col_idx = attrs
+                .r
                 .and_then(|r| parse_cell_ref(r).map(|(_, c)| c))
                 .unwrap_or(next_col);
             next_col = col_idx + 1;
 
-            let is_self_closing = tag.ends_with(b"/");
             if is_self_closing {
                 continue;
             }
@@ -336,7 +338,7 @@ impl SheetScanner {
                 None => col_idx,
             };
 
-            let kind = match find_attr(tag, b"t") {
+            let kind = match attrs.t {
                 Some(b"s") => CellKind::SharedString,
                 Some(b"b") => CellKind::Bool,
                 Some(b"inlineStr") => CellKind::InlineStr,
@@ -346,7 +348,8 @@ impl SheetScanner {
             };
             let is_date_style = self.opts.dates
                 && kind == CellKind::Number
-                && find_attr(tag, b"s")
+                && attrs
+                    .s
                     .and_then(parse_u32)
                     .and_then(|idx| self.date_xfs.get(idx as usize).copied())
                     .unwrap_or(false);
@@ -429,6 +432,70 @@ impl SheetScanner {
         }
         Ok(value)
     }
+}
+
+struct CellAttrs<'a> {
+    r: Option<&'a [u8]>,
+    t: Option<&'a [u8]>,
+    s: Option<&'a [u8]>,
+}
+
+/// Single-pass extraction of `r`, `t`, `s` attributes from a `<c ...>` tag.
+#[inline]
+fn parse_cell_attrs(tag: &[u8]) -> CellAttrs<'_> {
+    let mut attrs = CellAttrs {
+        r: None,
+        t: None,
+        s: None,
+    };
+    let mut i = 1; // skip 'c' (or prefix)
+    while i < tag.len() && !tag[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    while i < tag.len() {
+        while i < tag.len() && tag[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= tag.len() || tag[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < tag.len() && tag[i] != b'=' && !tag[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name = &tag[name_start..i];
+        while i < tag.len() && tag[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= tag.len() || tag[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < tag.len() && tag[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= tag.len() {
+            break;
+        }
+        let quote = tag[i];
+        if quote != b'"' && quote != b'\'' {
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        let Some(end_rel) = memchr(quote, &tag[val_start..]) else {
+            break;
+        };
+        let val = &tag[val_start..val_start + end_rel];
+        i = val_start + end_rel + 1;
+        match name {
+            b"r" => attrs.r = Some(val),
+            b"t" => attrs.t = Some(val),
+            b"s" => attrs.s = Some(val),
+            _ => {}
+        }
+    }
+    attrs
 }
 
 #[inline]
