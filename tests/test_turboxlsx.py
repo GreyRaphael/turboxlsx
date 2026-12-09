@@ -198,3 +198,35 @@ def test_error_handling_and_mode_exclusivity(tmp_path: Path):
             _ = r[5]
         with pytest.raises(ValueError):
             _ = r["Missing"]
+
+
+def test_reader_close_releases_mmap_handle(tmp_path: Path):
+    # Write a file > 256 KB so ZipSource takes the Mmap path
+    path = tmp_path / "large_mmap.xlsx"
+    tx.write(
+        path,
+        [[i, f"payload-text-{i:08d}", i * 0.25] for i in range(15_000)],
+        compression_level=0,
+    )
+    assert path.stat().st_size > 256 * 1024
+
+    with tx.open(path) as wb:
+        ws = wb[0]
+        it = ws.iter_rows(batch_size=5000)
+        first_batch = next(it)
+        assert len(first_batch) == 5000
+        it.close()
+        assert list(it) == []
+
+    # After context exit, both wb and ws (still in scope) must reject further access
+    with pytest.raises(ValueError, match="closed"):
+        _ = wb.sheet_names
+    with pytest.raises(ValueError, match="closed"):
+        _ = ws.read_rows()
+
+    # close() is idempotent
+    wb.close()
+
+    # On Windows, unlinking succeeds only if Mmap was actually dropped while wb/ws stay in scope
+    path.unlink()
+    assert not path.exists()

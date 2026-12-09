@@ -12,7 +12,16 @@ use pyo3::types::{
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+type SharedWorkbook = Arc<Mutex<Option<Arc<WorkbookReader>>>>;
 type SstPyCache = Arc<Mutex<Vec<Option<Py<PyString>>>>>;
+
+fn get_open_wb(slot: &SharedWorkbook) -> PyResult<Arc<WorkbookReader>> {
+    slot.lock()
+        .map_err(|_| TurboError::value("Reader lock poisoned"))?
+        .as_ref()
+        .map(Arc::clone)
+        .ok_or_else(|| PyValueError::new_err("Reader is closed"))
+}
 
 #[inline]
 fn cell_to_py<'py>(
@@ -136,7 +145,7 @@ fn resolve_sheet_key(wb: &WorkbookReader, key: &Bound<'_, PyAny>) -> PyResult<us
 
 #[pyclass(name = "Reader")]
 pub struct PyReader {
-    wb: Arc<WorkbookReader>,
+    wb: SharedWorkbook,
     sst_cache: SstPyCache,
 }
 
@@ -146,18 +155,19 @@ impl PyReader {
     fn new(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<Self> {
         let wb = open_reader_from_py(py, source)?;
         Ok(Self {
-            wb: Arc::new(wb),
+            wb: Arc::new(Mutex::new(Some(Arc::new(wb)))),
             sst_cache: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
     #[getter]
-    fn sheet_names(&self) -> Vec<String> {
-        self.wb.sheet_names().into_iter().map(str::to_owned).collect()
+    fn sheet_names(&self) -> PyResult<Vec<String>> {
+        let wb = get_open_wb(&self.wb)?;
+        Ok(wb.sheet_names().into_iter().map(str::to_owned).collect())
     }
 
-    fn __len__(&self) -> usize {
-        self.wb.sheet_count()
+    fn __len__(&self) -> PyResult<usize> {
+        Ok(get_open_wb(&self.wb)?.sheet_count())
     }
 
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<PySheetReader> {
@@ -165,12 +175,30 @@ impl PyReader {
     }
 
     fn sheet(&self, key: &Bound<'_, PyAny>) -> PyResult<PySheetReader> {
-        let idx = resolve_sheet_key(&self.wb, key)?;
+        let wb = get_open_wb(&self.wb)?;
+        let idx = resolve_sheet_key(&wb, key)?;
         Ok(PySheetReader {
             wb: Arc::clone(&self.wb),
             sheet_idx: idx,
             sst_cache: Arc::clone(&self.sst_cache),
         })
+    }
+
+    /// Release the underlying workbook archive and mmap file handle immediately.
+    /// Important on Windows where live memory-mapped files cannot be deleted or overwritten.
+    fn close(&self) -> PyResult<()> {
+        let mut guard = self
+            .wb
+            .lock()
+            .map_err(|_| TurboError::value("Reader lock poisoned"))?;
+        *guard = None;
+        drop(guard);
+        let mut cache = self
+            .sst_cache
+            .lock()
+            .map_err(|_| TurboError::value("SST cache lock poisoned"))?;
+        cache.clear();
+        Ok(())
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -182,14 +210,15 @@ impl PyReader {
         _exc_type: Option<&Bound<'_, PyAny>>,
         _exc_val: Option<&Bound<'_, PyAny>>,
         _exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
-        false
+    ) -> PyResult<bool> {
+        self.close()?;
+        Ok(false)
     }
 }
 
 #[pyclass(name = "SheetReader")]
 pub struct PySheetReader {
-    wb: Arc<WorkbookReader>,
+    wb: SharedWorkbook,
     sheet_idx: usize,
     sst_cache: SstPyCache,
 }
@@ -198,7 +227,8 @@ pub struct PySheetReader {
 impl PySheetReader {
     #[getter]
     fn name(&self) -> PyResult<String> {
-        Ok(self.wb.sheet_name(self.sheet_idx)?.to_owned())
+        let wb = get_open_wb(&self.wb)?;
+        Ok(wb.sheet_name(self.sheet_idx)?.to_owned())
     }
 
     #[pyo3(signature = (*, start_row=0, end_row=None, columns=None, skip_empty=false, dates=true))]
@@ -218,17 +248,18 @@ impl PySheetReader {
             skip_empty,
             dates,
         };
-        let wb = Arc::clone(&self.wb);
+        let wb = get_open_wb(&self.wb)?;
+        let wb_bg = Arc::clone(&wb);
         let idx = self.sheet_idx;
         let rows = py.detach(move || {
-            let (rows, _) = wb.read_all_rows(idx, opts)?;
+            let (rows, _) = wb_bg.read_all_rows(idx, opts)?;
             // Warm up SST while still off-GIL if any SST cell exists
             if rows.iter().any(|r| r.cells.iter().any(|c| matches!(c, ParsedCell::Sst(_)))) {
-                let _ = wb.sst();
+                let _ = wb_bg.sst();
             }
             Ok::<_, TurboError>(rows)
         })?;
-        rows_to_py_list(py, &rows, self.wb.sst(), &self.sst_cache)
+        rows_to_py_list(py, &rows, wb.sst(), &self.sst_cache)
     }
 
     #[pyo3(signature = (*, header=true, start_row=0, end_row=None, columns=None, skip_empty=false, dates=true))]
@@ -250,12 +281,13 @@ impl PySheetReader {
             skip_empty,
             dates,
         };
-        let wb = Arc::clone(&self.wb);
+        let wb = get_open_wb(&self.wb)?;
+        let wb_bg = Arc::clone(&wb);
         let idx = self.sheet_idx;
         let (rows, width) = py.detach(move || {
-            let res = wb.read_all_rows(idx, opts)?;
+            let res = wb_bg.read_all_rows(idx, opts)?;
             if res.0.iter().any(|r| r.cells.iter().any(|c| matches!(c, ParsedCell::Sst(_)))) {
-                let _ = wb.sst();
+                let _ = wb_bg.sst();
             }
             Ok::<_, TurboError>(res)
         })?;
@@ -265,7 +297,7 @@ impl PySheetReader {
             return Ok(dict);
         }
 
-        let sst = self.wb.sst();
+        let sst = wb.sst();
         let mut cache = self
             .sst_cache
             .lock()
@@ -331,13 +363,14 @@ impl PySheetReader {
             skip_empty,
             dates,
         };
-        let wb = Arc::clone(&self.wb);
+        let wb = get_open_wb(&self.wb)?;
+        let wb_bg = Arc::clone(&wb);
         let idx = self.sheet_idx;
-        let scanner = py.detach(move || wb.open_sheet_scanner(idx, opts))?;
+        let scanner = py.detach(move || wb_bg.open_sheet_scanner(idx, opts))?;
         Ok(PyRowBatchIterator {
-            wb: Arc::clone(&self.wb),
             sst_cache: Arc::clone(&self.sst_cache),
-            state: Mutex::new(BatchState {
+            state: Mutex::new(Some(BatchState {
+                wb,
                 scanner,
                 expected_row: start_row,
                 skip_empty,
@@ -345,13 +378,14 @@ impl PySheetReader {
                 max_col_seen: 0,
                 pending_row: None,
                 finished: false,
-            }),
+            })),
             batch_size,
         })
     }
 }
 
 struct BatchState {
+    wb: Arc<WorkbookReader>,
     scanner: SheetScanner,
     expected_row: usize,
     skip_empty: bool,
@@ -363,28 +397,39 @@ struct BatchState {
 
 #[pyclass(name = "RowBatchIterator")]
 pub struct PyRowBatchIterator {
-    wb: Arc<WorkbookReader>,
     sst_cache: SstPyCache,
-    state: Mutex<BatchState>,
+    state: Mutex<Option<BatchState>>,
     batch_size: usize,
 }
 
 #[pymethods]
 impl PyRowBatchIterator {
+    fn close(&self) -> PyResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| TurboError::value("Iterator lock poisoned"))?;
+        *guard = None;
+        Ok(())
+    }
+
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 
     fn __next__<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyList>>> {
         let batch_size = self.batch_size;
-        let wb = Arc::clone(&self.wb);
-        let rows = py.detach(|| {
-            let mut st = self
+        let result = py.detach(|| {
+            let mut guard = self
                 .state
                 .lock()
                 .map_err(|_| TurboError::value("Iterator lock poisoned"))?;
+            let Some(st) = guard.as_mut() else {
+                return Ok::<_, TurboError>(None);
+            };
             if st.finished && st.pending_row.is_none() {
-                return Ok::<_, TurboError>(Vec::new());
+                *guard = None;
+                return Ok(None);
             }
             let mut batch = Vec::with_capacity(batch_size.min(8192));
             while batch.len() < batch_size {
@@ -419,9 +464,11 @@ impl PyRowBatchIterator {
                     }
                 }
             }
-            let target_width = st
-                .fixed_width
-                .unwrap_or_else(|| st.scanner.dimension_hint().map_or(st.max_col_seen, |(_, c)| c.max(st.max_col_seen)));
+            let target_width = st.fixed_width.unwrap_or_else(|| {
+                st.scanner
+                    .dimension_hint()
+                    .map_or(st.max_col_seen, |(_, c)| c.max(st.max_col_seen))
+            });
             if target_width > 0 {
                 for row in &mut batch {
                     if row.cells.len() < target_width {
@@ -429,16 +476,27 @@ impl PyRowBatchIterator {
                     }
                 }
             }
-            if batch.iter().any(|r| r.cells.iter().any(|c| matches!(c, ParsedCell::Sst(_)))) {
+            if batch.is_empty() {
+                *guard = None;
+                return Ok(None);
+            }
+            let wb = Arc::clone(&st.wb);
+            if batch
+                .iter()
+                .any(|r| r.cells.iter().any(|c| matches!(c, ParsedCell::Sst(_))))
+            {
                 let _ = wb.sst();
             }
-            Ok(batch)
+            if st.finished && st.pending_row.is_none() {
+                *guard = None;
+            }
+            Ok(Some((wb, batch)))
         })?;
 
-        if rows.is_empty() {
+        let Some((wb, rows)) = result else {
             return Ok(None);
-        }
-        Ok(Some(rows_to_py_list(py, &rows, self.wb.sst(), &self.sst_cache)?))
+        };
+        Ok(Some(rows_to_py_list(py, &rows, wb.sst(), &self.sst_cache)?))
     }
 }
 
