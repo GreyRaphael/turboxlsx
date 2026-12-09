@@ -9,6 +9,7 @@ import time
 import fastexcel
 import numpy as np
 import openpyxl
+import pyarrow as pa
 from python_calamine import CalamineWorkbook
 import xlsxwriter
 
@@ -28,6 +29,10 @@ def bench_numeric_multi_sheet(tmp: Path) -> None:
 
     cols1_np = [np.arange(rows, dtype=np.float64) + j for j in range(c1)]
     cols2_np = [np.arange(rows, dtype=np.float64) + j for j in range(c2)]
+    mat1_np = np.column_stack(cols1_np)
+    mat2_np = np.column_stack(cols2_np)
+    pa_tbl1 = pa.table(dict(zip(h1, cols1_np)))
+    pa_tbl2 = pa.table(dict(zip(h2, cols2_np)))
     cols1_py = [a.tolist() for a in cols1_np]
     cols2_py = [a.tolist() for a in cols2_np]
     rows1_py = [[float(i + j) for j in range(c1)] for i in range(rows)]
@@ -41,6 +46,18 @@ def bench_numeric_multi_sheet(tmp: Path) -> None:
         wb.add_sheet("S1", h1).write_columns(cols1_np)
         wb.add_sheet("S2", h2).write_columns(cols2_np)
     print(f"  turboxlsx (NumPy columnar, parallel):   {fmt_rate(total_cells, time.perf_counter() - t0)}")
+
+    p_pa = tmp / "tx_arrow_w.xlsx"
+    t0 = time.perf_counter()
+    tx.write(p_pa, {"S1": pa_tbl1, "S2": pa_tbl2}, compression_level=1)
+    print(f"  turboxlsx (Arrow Table, parallel):      {fmt_rate(total_cells, time.perf_counter() - t0)}")
+
+    p_mat = tmp / "tx_mat2d.xlsx"
+    t0 = time.perf_counter()
+    with tx.Writer(p_mat, compression_level=1) as wb:
+        wb.add_sheet("S1", h1).write_rows(mat1_np)
+        wb.add_sheet("S2", h2).write_rows(mat2_np)
+    print(f"  turboxlsx (2D NumPy streaming):         {fmt_rate(total_cells, time.perf_counter() - t0)}")
 
     p = tmp / "tx_py_col.xlsx"
     t0 = time.perf_counter()
@@ -73,10 +90,22 @@ def bench_numeric_multi_sheet(tmp: Path) -> None:
     print(f"\n=== 2. Multi-sheet Numeric Read ({total_cells:,} cells) ===")
     t0 = time.perf_counter()
     with tx.open(p) as rwb:
+        ta1 = pa.table(rwb["S1"].read_arrow())
+        ta2 = pa.table(rwb["S2"].read_arrow())
+    assert ta1.num_rows == rows and ta2.num_rows == rows
+    print(f"  turboxlsx (read_arrow -> pyarrow):      {fmt_rate(total_cells, time.perf_counter() - t0)}")
+
+    t0 = time.perf_counter()
+    all_r = tx.read(p, sheet=None)
+    assert len(all_r["S1"]) == rows + 1 and len(all_r["S2"]) == rows + 1
+    print(f"  turboxlsx (read_all parallel):          {fmt_rate(total_cells, time.perf_counter() - t0)}")
+
+    t0 = time.perf_counter()
+    with tx.open(p) as rwb:
         r1 = rwb["S1"].read_rows()
         r2 = rwb["S2"].read_rows()
     assert len(r1) == rows + 1 and len(r2) == rows + 1
-    print(f"  turboxlsx (read_rows):                  {fmt_rate(total_cells, time.perf_counter() - t0)}")
+    print(f"  turboxlsx (read_rows sequential):       {fmt_rate(total_cells, time.perf_counter() - t0)}")
 
     t0 = time.perf_counter()
     fwb = fastexcel.read_excel(p)
@@ -131,6 +160,11 @@ def bench_mixed_read_write(tmp: Path) -> None:
 
     print(f"\n=== 4. Mixed Dataset Read Full ({total_cells:,} cells, SST file) ===")
     t0 = time.perf_counter()
+    ta_mix = pa.table(tx.read_arrow(p_sst))
+    assert ta_mix.num_rows == rows
+    print(f"  turboxlsx (read_arrow -> pyarrow):      {fmt_rate(total_cells, time.perf_counter() - t0)}")
+
+    t0 = time.perf_counter()
     res = tx.read(p_sst)
     assert len(res) == rows + 1
     print(f"  turboxlsx (read_rows):                  {fmt_rate(total_cells, time.perf_counter() - t0)}")
@@ -165,15 +199,20 @@ def bench_mixed_read_write(tmp: Path) -> None:
     assert len(ores) == rows + 1
     print(f"  openpyxl (read_only=True):              {fmt_rate(total_cells, time.perf_counter() - t0)}")
 
-    print("\n=== 5. Partial Read (first 1,000 rows x 2 cols out of 100k x 10) ===")
+    print("\n=== 5. Partial Read (first 1,000 rows x 2 cols by name out of 100k x 10) ===")
     t0 = time.perf_counter()
-    part = tx.read(p_sst, start_row=0, end_row=1000, columns=[0, 2])
+    part = tx.read(p_sst, start_row=0, end_row=1000, columns=["c0", "c2"])
     assert len(part) == 1000
-    print(f"  turboxlsx (early-exit + projection):    {(time.perf_counter() - t0) * 1000:.2f} ms")
+    print(f"  turboxlsx (early-exit + col names):     {(time.perf_counter() - t0) * 1000:.2f} ms")
+
+    t0 = time.perf_counter()
+    part_a = pa.table(tx.read_arrow(p_sst, start_row=0, end_row=1000, columns=["c0", "c2"]))
+    assert part_a.num_rows == 999
+    print(f"  turboxlsx (read_arrow early-exit):      {(time.perf_counter() - t0) * 1000:.2f} ms")
 
     t0 = time.perf_counter()
     fwb = fastexcel.read_excel(p_sst)
-    fpart = fwb.load_sheet_by_idx(0, n_rows=999, use_columns=[0, 2]).to_arrow()
+    fpart = fwb.load_sheet_by_idx(0, n_rows=999, use_columns=["c0", "c2"]).to_arrow()
     assert fpart.num_rows == 999
     print(f"  fastexcel (n_rows=999, use_columns):    {(time.perf_counter() - t0) * 1000:.2f} ms")
 
