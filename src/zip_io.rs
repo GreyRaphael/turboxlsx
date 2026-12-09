@@ -7,8 +7,9 @@ use flate2::Compression;
 use memmap2::Mmap;
 use rawzip::{CompressionMethod, DataDescriptorOutput, ZipArchive, ZipArchiveEntryWayfinder, ZipArchiveWriter};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Backing byte storage for zero-copy ZIP reading.
 pub enum ZipSource {
@@ -61,12 +62,13 @@ pub struct EntryMeta {
 
 /// Zero-copy indexed ZIP archive for fast random & streaming entry reads.
 pub struct IndexedZip {
-    source: ZipSource,
+    source: Arc<ZipSource>,
     entries: AHashMap<String, EntryMeta>,
 }
 
 impl IndexedZip {
     pub fn open(source: ZipSource) -> Result<Self> {
+        let source = Arc::new(source);
         let archive = ZipArchive::from_slice(source.as_slice())?;
         let mut entries = AHashMap::new();
         let mut iter = archive.entries();
@@ -106,13 +108,13 @@ impl IndexedZip {
             .map(|(_, &m)| m)
     }
 
-    fn entry_raw_slice(&self, meta: EntryMeta) -> Result<&[u8]> {
+    fn entry_raw_range(&self, meta: EntryMeta) -> Result<(usize, usize)> {
         let slice = self.source.as_slice();
         let archive = ZipArchive::from_slice(slice)?;
         let local = archive.get_entry(meta.wayfinder)?;
         let raw = local.data();
         let start = raw.as_ptr() as usize - slice.as_ptr() as usize;
-        Ok(&slice[start..start + raw.len()])
+        Ok((start, start + raw.len()))
     }
 
     /// Read an entire entry into memory (used for small XML files: workbook, rels, styles, sst).
@@ -120,7 +122,8 @@ impl IndexedZip {
         let meta = self
             .find_meta(path)
             .ok_or_else(|| TurboError::Zip(format!("Missing ZIP entry: {path}")))?;
-        let raw = self.entry_raw_slice(meta)?;
+        let (start, end) = self.entry_raw_range(meta)?;
+        let raw = &self.source.as_slice()[start..end];
 
         match meta.method {
             CompressionMethod::STORE => Ok(raw.to_vec()),
@@ -137,18 +140,23 @@ impl IndexedZip {
         }
     }
 
-    /// Open a streaming reader over an entry (supports early exit without decompressing the full file).
-    pub fn open_entry_stream<'a>(&'a self, path: &str) -> Result<EntryStream<'a>> {
+    /// Open a `'static + Send` streaming reader over an entry (zero-copy Arc over mmap/bytes).
+    pub fn open_entry_stream(&self, path: &str) -> Result<EntryStream> {
         let meta = self
             .find_meta(path)
             .ok_or_else(|| TurboError::Zip(format!("Missing ZIP entry: {path}")))?;
-        let raw = self.entry_raw_slice(meta)?;
+        let (start, end) = self.entry_raw_range(meta)?;
+        let reader = ArcSliceReader {
+            source: Arc::clone(&self.source),
+            pos: start,
+            end,
+        };
 
         match meta.method {
-            CompressionMethod::STORE => Ok(EntryStream::Stored(raw)),
+            CompressionMethod::STORE => Ok(EntryStream::Stored(reader)),
             CompressionMethod::DEFLATE => Ok(EntryStream::Deflated(BufReader::with_capacity(
                 64 * 1024,
-                DeflateDecoder::new(raw),
+                DeflateDecoder::new(reader),
             ))),
             other => Err(TurboError::Zip(format!(
                 "Unsupported compression method {other:?} for {path}"
@@ -157,12 +165,42 @@ impl IndexedZip {
     }
 }
 
-pub enum EntryStream<'a> {
-    Stored(&'a [u8]),
-    Deflated(BufReader<DeflateDecoder<&'a [u8]>>),
+/// Zero-copy `Read + BufRead` cursor over a byte range inside an `Arc<ZipSource>`.
+pub struct ArcSliceReader {
+    source: Arc<ZipSource>,
+    pos: usize,
+    end: usize,
 }
 
-impl Read for EntryStream<'_> {
+impl Read for ArcSliceReader {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let slice = &self.source.as_slice()[self.pos..self.end];
+        let n = slice.len().min(buf.len());
+        buf[..n].copy_from_slice(&slice[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl BufRead for ArcSliceReader {
+    #[inline]
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        Ok(&self.source.as_slice()[self.pos..self.end])
+    }
+
+    #[inline]
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.end);
+    }
+}
+
+pub enum EntryStream {
+    Stored(ArcSliceReader),
+    Deflated(BufReader<DeflateDecoder<ArcSliceReader>>),
+}
+
+impl Read for EntryStream {
     #[inline]
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
