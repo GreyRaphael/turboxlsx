@@ -66,26 +66,6 @@ pub fn parse_cell_ref(s: &[u8]) -> Option<(usize, usize)> {
     Some((row - 1, col - 1))
 }
 
-/// Parse an Excel column letter prefix (e.g. `b"AB"`) into 0-based column index.
-#[inline]
-pub fn parse_col_letters(s: &[u8]) -> Option<usize> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut col: usize = 0;
-    for &b in s {
-        let v = if b.is_ascii_uppercase() {
-            (b - b'A') as usize + 1
-        } else if b.is_ascii_lowercase() {
-            (b - b'a') as usize + 1
-        } else {
-            return None;
-        };
-        col = col * 26 + v;
-    }
-    Some(col - 1)
-}
-
 /// Validate an Excel worksheet name against OOXML rules.
 pub fn validate_sheet_name(name: &str) -> Result<()> {
     if name.is_empty() {

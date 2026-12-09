@@ -105,7 +105,6 @@ def bench_mixed_read_write(tmp: Path) -> None:
     cols = 10
     total_cells = rows * cols
     cities = ["Shanghai", "Beijing", "Shenzhen", "Hangzhou", "Chengdu"]
-    headers = [f"c{i}" for i in range(cols)]
     data_cols = {
         "c0": np.arange(rows, dtype=np.int64),
         "c1": np.arange(rows, dtype=np.float64) * 1.25,

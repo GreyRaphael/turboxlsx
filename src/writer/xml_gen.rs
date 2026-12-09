@@ -266,6 +266,7 @@ impl StreamingSheetState {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn write_row_values(&mut self, cells: &[CellValue], mut sst: Option<&mut SstBuilder>) -> Result<()> {
         self.ensure_cols(cells.len())?;
         let r = self.begin_row()?;

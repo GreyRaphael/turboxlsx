@@ -91,6 +91,7 @@ impl IndexedZip {
         Ok(Self { source, entries })
     }
 
+    #[cfg(test)]
     pub fn contains(&self, path: &str) -> bool {
         self.entries.contains_key(path)
     }

@@ -1,4 +1,4 @@
-use pyo3::exceptions::{PyIndexError, PyIOError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyIOError, PyValueError};
 use pyo3::PyErr;
 use std::fmt;
 
@@ -10,7 +10,6 @@ pub enum TurboError {
     Zip(String),
     Value(String),
     Index(String),
-    Type(String),
 }
 
 impl TurboError {
@@ -21,10 +20,6 @@ impl TurboError {
     pub fn index(msg: impl Into<String>) -> Self {
         Self::Index(msg.into())
     }
-
-    pub fn type_err(msg: impl Into<String>) -> Self {
-        Self::Type(msg.into())
-    }
 }
 
 impl fmt::Display for TurboError {
@@ -34,7 +29,6 @@ impl fmt::Display for TurboError {
             Self::Zip(msg) => write!(f, "ZIP error: {msg}"),
             Self::Value(msg) => write!(f, "{msg}"),
             Self::Index(msg) => write!(f, "{msg}"),
-            Self::Type(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -60,7 +54,6 @@ impl From<TurboError> for PyErr {
             TurboError::Zip(msg) => PyValueError::new_err(format!("Invalid xlsx archive: {msg}")),
             TurboError::Value(msg) => PyValueError::new_err(msg),
             TurboError::Index(msg) => PyIndexError::new_err(msg),
-            TurboError::Type(msg) => PyTypeError::new_err(msg),
         }
     }
 }
