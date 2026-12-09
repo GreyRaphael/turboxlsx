@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import time
 
+import fastexcel
 import numpy as np
 import openpyxl
 from python_calamine import CalamineWorkbook
@@ -78,6 +79,20 @@ def bench_numeric_multi_sheet(tmp: Path) -> None:
     print(f"  turboxlsx (read_rows):                  {fmt_rate(total_cells, time.perf_counter() - t0)}")
 
     t0 = time.perf_counter()
+    fwb = fastexcel.read_excel(p)
+    fr1 = fwb.load_sheet_by_name("S1").to_arrow()
+    fr2 = fwb.load_sheet_by_name("S2").to_arrow()
+    assert fr1.num_rows == rows and fr2.num_rows == rows
+    print(f"  fastexcel (to_arrow):                   {fmt_rate(total_cells, time.perf_counter() - t0)}")
+
+    t0 = time.perf_counter()
+    fwb = fastexcel.read_excel(p)
+    fd1 = fwb.load_sheet_by_name("S1").to_arrow().to_pydict()
+    fd2 = fwb.load_sheet_by_name("S2").to_arrow().to_pydict()
+    assert len(fd1["col_0"]) == rows and len(fd2["col_0"]) == rows
+    print(f"  fastexcel (to_arrow -> pydict):         {fmt_rate(total_cells, time.perf_counter() - t0)}")
+
+    t0 = time.perf_counter()
     cwb = CalamineWorkbook.from_path(str(p))
     cr1 = cwb.get_sheet_by_name("S1").to_python()
     cr2 = cwb.get_sheet_by_name("S2").to_python()
@@ -127,6 +142,18 @@ def bench_mixed_read_write(tmp: Path) -> None:
     print(f"  turboxlsx (read_columns):               {fmt_rate(total_cells, time.perf_counter() - t0)}")
 
     t0 = time.perf_counter()
+    fwb = fastexcel.read_excel(p_sst)
+    fres = fwb.load_sheet_by_idx(0).to_arrow()
+    assert fres.num_rows == rows
+    print(f"  fastexcel (to_arrow):                   {fmt_rate(total_cells, time.perf_counter() - t0)}")
+
+    t0 = time.perf_counter()
+    fwb = fastexcel.read_excel(p_sst)
+    fdict = fwb.load_sheet_by_idx(0).to_arrow().to_pydict()
+    assert len(fdict["c0"]) == rows
+    print(f"  fastexcel (to_arrow -> pydict):         {fmt_rate(total_cells, time.perf_counter() - t0)}")
+
+    t0 = time.perf_counter()
     cwb = CalamineWorkbook.from_path(str(p_sst))
     cres = cwb.get_sheet_by_index(0).to_python()
     assert len(cres) == rows + 1
@@ -144,6 +171,12 @@ def bench_mixed_read_write(tmp: Path) -> None:
     part = tx.read(p_sst, start_row=0, end_row=1000, columns=[0, 2])
     assert len(part) == 1000
     print(f"  turboxlsx (early-exit + projection):    {(time.perf_counter() - t0) * 1000:.2f} ms")
+
+    t0 = time.perf_counter()
+    fwb = fastexcel.read_excel(p_sst)
+    fpart = fwb.load_sheet_by_idx(0, n_rows=999, use_columns=[0, 2]).to_arrow()
+    assert fpart.num_rows == 999
+    print(f"  fastexcel (n_rows=999, use_columns):    {(time.perf_counter() - t0) * 1000:.2f} ms")
 
 
 if __name__ == "__main__":
