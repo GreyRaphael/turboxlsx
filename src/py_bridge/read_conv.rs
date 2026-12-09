@@ -1,3 +1,4 @@
+use crate::arrow_ffi::{rows_to_arrow_table, PyArrowTable};
 use crate::error::TurboError;
 use crate::reader::sheet::{ParsedCell, ParsedRow, ReadOptions, SheetScanner};
 use crate::reader::sst::SharedStrings;
@@ -544,6 +545,41 @@ impl PySheetReader {
         })?;
 
         rows_to_py_columns_dict(py, &rows, width, header, wb.sst(), &self.sst_cache)
+    }
+
+    /// Zero-boxing columnar read returning an Arrow PyCapsule (`__arrow_c_stream__`) container.
+    /// Consumable directly by `pyarrow.table(...)`, `polars.from_arrow(...)`, and DuckDB.
+    #[pyo3(signature = (*, header=true, start_row=0, end_row=None, columns=None, skip_empty=false, dates=true, fill_merged=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn read_arrow(
+        &self,
+        py: Python<'_>,
+        header: bool,
+        start_row: usize,
+        end_row: Option<usize>,
+        columns: Option<&Bound<'_, PyAny>>,
+        skip_empty: bool,
+        dates: bool,
+        fill_merged: bool,
+    ) -> PyResult<PyArrowTable> {
+        let selectors = parse_col_selectors(columns)?;
+        let wb = get_open_wb(&self.wb)?;
+        let idx = self.sheet_idx;
+        let table = py.detach(move || {
+            let resolved_cols = resolve_col_selectors(&wb, idx, start_row, selectors)?;
+            let opts = ReadOptions {
+                start_row,
+                end_row,
+                columns: resolved_cols,
+                skip_empty,
+                dates,
+                fill_merged,
+            };
+            let (rows, width) = wb.read_all_rows(idx, opts)?;
+            let sst = wb.sst();
+            Ok::<_, TurboError>(rows_to_arrow_table(&rows, width, header, sst))
+        })?;
+        Ok(PyArrowTable::from_data(table))
     }
 
     #[pyo3(signature = (*, batch_size=4096, start_row=0, end_row=None, columns=None, skip_empty=false, dates=true))]

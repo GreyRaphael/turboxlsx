@@ -372,3 +372,47 @@ def test_merged_cells_and_fill_merged(tmp_path: Path):
 
     cols_all = tx.read(path, as_columns=True, fill_merged=True)
     assert cols_all["Val"] == [10, 20, 30, "Total"]
+
+
+def test_arrow_zero_copy_roundtrip_and_2d_numpy():
+    pa = pytest.importorskip("pyarrow")
+    np = pytest.importorskip("numpy")
+
+    # 1. Arrow Table -> turboxlsx write -> turboxlsx read_arrow -> PyArrow Table
+    src_tbl = pa.table({
+        "i64": pa.array([1, 2, None, 4], type=pa.int64()),
+        "f64": pa.array([1.5, None, 3.25, -4.0], type=pa.float64()),
+        "flag": pa.array([True, False, None, True], type=pa.bool_()),
+        "text": pa.array(["alpha", "beta & gamma", None, "delta"], type=pa.string()),
+        "day": pa.array([dt.date(2026, 12, 10), None, dt.date(2026, 1, 1), dt.date(2025, 6, 15)], type=pa.date32()),
+        "ts": pa.array(
+            [dt.datetime(2026, 12, 10, 14, 30, 0), dt.datetime(2026, 1, 1, 0, 0, 0), None, dt.datetime(2025, 5, 5, 8, 15, 0)],
+            type=pa.timestamp("us"),
+        ),
+    })
+
+    raw = tx.write(None, src_tbl, native_dates=True)
+    assert isinstance(raw, bytes)
+
+    arrow_obj = tx.read_arrow(raw, dates=True)
+    assert arrow_obj.num_rows == 4
+    assert arrow_obj.num_columns == 6
+    assert arrow_obj.column_names == ["i64", "f64", "flag", "text", "day", "ts"]
+
+    dst_tbl = pa.table(arrow_obj)
+    assert dst_tbl.to_pydict() == src_tbl.to_pydict()
+
+    # Consuming the stream a second time raises ValueError
+    with pytest.raises(ValueError, match="consumed"):
+        pa.table(arrow_obj)
+
+    # 2. 2D NumPy matrix direct write
+    mat = np.arange(12, dtype=np.float64).reshape(4, 3)
+    raw_mat = tx.write(None, mat, headers=["a", "b", "c"])
+    assert isinstance(raw_mat, bytes)
+    mat_tbl = pa.table(tx.read_arrow(raw_mat))
+    assert mat_tbl.to_pydict() == {
+        "a": [0, 3, 6, 9],
+        "b": [1, 4, 7, 10],
+        "c": [2, 5, 8, 11],
+    }

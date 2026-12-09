@@ -1,3 +1,4 @@
+use crate::arrow_ffi::extract_columns_from_arrow_stream;
 use crate::error::TurboError;
 use crate::util::date::{date_to_excel_serial, datetime_to_excel_serial, ExcelDateTime};
 use crate::writer::column::{CellValue, ColumnData, StringArena};
@@ -11,8 +12,8 @@ use pyo3::buffer::{ElementType, PyUntypedBuffer};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDate, PyDateAccess, PyDateTime, PyDict, PyFloat, PyInt, PyList,
-    PyString, PyTimeAccess, PyTuple,
+    PyBool, PyByteArray, PyBytes, PyCapsule, PyDate, PyDateAccess, PyDateTime, PyDict, PyFloat,
+    PyInt, PyList, PyString, PyTimeAccess, PyTuple,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -925,6 +926,22 @@ impl PySheetWriter {
             .lock()
             .map_err(|_| TurboError::value("Lock poisoned"))?
             .native_dates;
+
+        // Zero-copy Arrow C Stream fast path (Polars DataFrame, PyArrow Table/RecordBatch, DuckDB, etc.)
+        if columns.hasattr("__arrow_c_stream__")? {
+            let cap_any = columns.call_method0("__arrow_c_stream__")?;
+            let capsule = cap_any.cast::<PyCapsule>()?;
+            let cols = extract_columns_from_arrow_stream(capsule, native_dates)?;
+            let mut wb = self
+                .workbook
+                .lock()
+                .map_err(|_| TurboError::value("Lock poisoned"))?;
+            for (header, col) in cols {
+                wb.add_column(self.sheet_idx, col, Some(header))?;
+            }
+            return Ok(());
+        }
+
         if let Ok(dict) = columns.cast::<PyDict>() {
             for (k, v) in dict.iter() {
                 let header: String = k.extract()?;
@@ -949,7 +966,33 @@ impl PySheetWriter {
         Ok(())
     }
 
-    fn write_rows(&self, rows: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn write_rows(&self, py: Python<'_>, rows: &Bound<'_, PyAny>) -> PyResult<()> {
+        // Zero-copy 2D C-contiguous NumPy/buffer matrix fast path (runs off-GIL!)
+        if let Some(matrix) = try_extract_2d_buffer(py, rows)? {
+            let workbook = Arc::clone(&self.workbook);
+            let sheet_idx = self.sheet_idx;
+            py.detach(move || {
+                let mut wb = workbook
+                    .lock()
+                    .map_err(|_| TurboError::value("Lock poisoned"))?;
+                wb.check_open()?;
+                let level = wb.compression_level;
+                let nan_policy = wb.nan_policy;
+                let WorkbookWriter {
+                    ref mut sheets,
+                    ref mut sst,
+                    ..
+                } = *wb;
+                let len = sheets.len();
+                let sheet = sheets.get_mut(sheet_idx).ok_or_else(|| {
+                    TurboError::index(format!("Sheet index {sheet_idx} out of range (0..{len})"))
+                })?;
+                let state = sheet.ensure_streaming(level, nan_policy, sst.as_mut())?;
+                stream_2d_matrix(state, matrix)
+            })?;
+            return Ok(());
+        }
+
         let mut wb = self
             .workbook
             .lock()
@@ -970,4 +1013,182 @@ impl PySheetWriter {
         let state = sheet.ensure_streaming(level, nan_policy, sst.as_mut())?;
         stream_py_rows(state, sst.as_mut(), rows, native_dates)
     }
+}
+
+enum Matrix2D {
+    Floats { data: Vec<f64>, nrows: usize, ncols: usize },
+    Ints { data: Vec<i64>, nrows: usize, ncols: usize },
+    Bools { data: Vec<bool>, nrows: usize, ncols: usize },
+}
+
+fn try_extract_2d_buffer(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Option<Matrix2D>> {
+    if obj.is_instance_of::<PyList>()
+        || obj.is_instance_of::<PyTuple>()
+        || obj.is_instance_of::<PyString>()
+        || obj.is_instance_of::<PyBytes>()
+        || obj.is_instance_of::<PyByteArray>()
+    {
+        return Ok(None);
+    }
+    let Ok(buf) = PyUntypedBuffer::get(obj) else {
+        return Ok(None);
+    };
+    if buf.dimensions() != 2 || !buf.is_c_contiguous() {
+        return Ok(None);
+    }
+    let shape = buf.shape();
+    let (nrows, ncols) = (shape[0], shape[1]);
+    let mat = match ElementType::from_format(buf.format()) {
+        ElementType::Float { bytes: 8 } => Matrix2D::Floats {
+            data: buf.into_typed::<f64>()?.to_vec(py)?,
+            nrows,
+            ncols,
+        },
+        ElementType::Float { bytes: 4 } => Matrix2D::Floats {
+            data: buf
+                .into_typed::<f32>()?
+                .to_vec(py)?
+                .into_iter()
+                .map(f64::from)
+                .collect(),
+            nrows,
+            ncols,
+        },
+        ElementType::SignedInteger { bytes: 8 } => Matrix2D::Ints {
+            data: buf.into_typed::<i64>()?.to_vec(py)?,
+            nrows,
+            ncols,
+        },
+        ElementType::SignedInteger { bytes: 4 } => Matrix2D::Ints {
+            data: buf
+                .into_typed::<i32>()?
+                .to_vec(py)?
+                .into_iter()
+                .map(i64::from)
+                .collect(),
+            nrows,
+            ncols,
+        },
+        ElementType::SignedInteger { bytes: 2 } => Matrix2D::Ints {
+            data: buf
+                .into_typed::<i16>()?
+                .to_vec(py)?
+                .into_iter()
+                .map(i64::from)
+                .collect(),
+            nrows,
+            ncols,
+        },
+        ElementType::SignedInteger { bytes: 1 } => Matrix2D::Ints {
+            data: buf
+                .into_typed::<i8>()?
+                .to_vec(py)?
+                .into_iter()
+                .map(i64::from)
+                .collect(),
+            nrows,
+            ncols,
+        },
+        ElementType::UnsignedInteger { bytes: 4 } => Matrix2D::Ints {
+            data: buf
+                .into_typed::<u32>()?
+                .to_vec(py)?
+                .into_iter()
+                .map(i64::from)
+                .collect(),
+            nrows,
+            ncols,
+        },
+        ElementType::UnsignedInteger { bytes: 2 } => Matrix2D::Ints {
+            data: buf
+                .into_typed::<u16>()?
+                .to_vec(py)?
+                .into_iter()
+                .map(i64::from)
+                .collect(),
+            nrows,
+            ncols,
+        },
+        ElementType::UnsignedInteger { bytes: 1 } => Matrix2D::Ints {
+            data: buf
+                .into_typed::<u8>()?
+                .to_vec(py)?
+                .into_iter()
+                .map(i64::from)
+                .collect(),
+            nrows,
+            ncols,
+        },
+        ElementType::Bool => {
+            let len = buf.item_count();
+            let raw = if len == 0 {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(buf.buf_ptr() as *const u8, len) }
+            };
+            Matrix2D::Bools {
+                data: raw.iter().map(|&b| b != 0).collect(),
+                nrows,
+                ncols,
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(mat))
+}
+
+fn stream_2d_matrix(state: &mut StreamingSheetState, mat: Matrix2D) -> crate::error::Result<()> {
+    let mut row_int_buf = itoa::Buffer::new();
+    let mut cell_int_buf = itoa::Buffer::new();
+    let mut flt_buf = zmij::Buffer::new();
+    let nan_policy = state.nan_policy();
+
+    match mat {
+        Matrix2D::Floats { data, nrows, ncols } => {
+            state.ensure_cols(ncols)?;
+            let col_letters: Vec<Box<[u8]>> =
+                (0..ncols).map(|c| state.col_letter(c).into()).collect();
+            for r in 0..nrows {
+                let excel_row = state.begin_row()?;
+                let row_str = row_int_buf.format(excel_row).as_bytes();
+                let row_slice = &data[r * ncols..(r + 1) * ncols];
+                let buf = state.buf_mut();
+                for (c, &val) in row_slice.iter().enumerate() {
+                    write_cell_float(buf, &col_letters[c], row_str, val, &mut flt_buf, nan_policy)?;
+                }
+                state.end_row()?;
+            }
+        }
+        Matrix2D::Ints { data, nrows, ncols } => {
+            state.ensure_cols(ncols)?;
+            let col_letters: Vec<Box<[u8]>> =
+                (0..ncols).map(|c| state.col_letter(c).into()).collect();
+            for r in 0..nrows {
+                let excel_row = state.begin_row()?;
+                let row_str = row_int_buf.format(excel_row).as_bytes();
+                let row_slice = &data[r * ncols..(r + 1) * ncols];
+                let buf = state.buf_mut();
+                for (c, &val) in row_slice.iter().enumerate() {
+                    write_cell_int(buf, &col_letters[c], row_str, val, &mut cell_int_buf);
+                }
+                state.end_row()?;
+            }
+        }
+        Matrix2D::Bools { data, nrows, ncols } => {
+            state.ensure_cols(ncols)?;
+            let col_letters: Vec<Box<[u8]>> =
+                (0..ncols).map(|c| state.col_letter(c).into()).collect();
+            for r in 0..nrows {
+                let excel_row = state.begin_row()?;
+                let row_str = row_int_buf.format(excel_row).as_bytes();
+                let row_slice = &data[r * ncols..(r + 1) * ncols];
+                let buf = state.buf_mut();
+                for (c, &val) in row_slice.iter().enumerate() {
+                    write_cell_bool(buf, &col_letters[c], row_str, val);
+                }
+                state.end_row()?;
+            }
+        }
+    }
+    Ok(())
 }

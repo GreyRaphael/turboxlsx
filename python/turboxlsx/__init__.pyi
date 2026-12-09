@@ -7,6 +7,16 @@ BytesLike = bytes | bytearray | memoryview
 Source = PathLike | BytesLike
 NanPolicy = Literal["empty", "error"]
 
+class ArrowTable:
+    @property
+    def num_rows(self) -> int: ...
+    @property
+    def num_columns(self) -> int: ...
+    @property
+    def column_names(self) -> list[str]: ...
+    def __arrow_c_schema__(self) -> Any: ...
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any: ...
+
 class RowBatchIterator(Iterator[list[list[Any]]]):
     def close(self) -> None: ...
     def __iter__(self) -> RowBatchIterator: ...
@@ -44,6 +54,17 @@ class SheetReader:
         dates: bool = True,
         fill_merged: bool = False,
     ) -> dict[str, list[Any]]: ...
+    def read_arrow(
+        self,
+        *,
+        header: bool = True,
+        start_row: int = 0,
+        end_row: int | None = None,
+        columns: ColSpec | None = None,
+        skip_empty: bool = False,
+        dates: bool = True,
+        fill_merged: bool = False,
+    ) -> ArrowTable: ...
     def iter_rows(
         self,
         *,
@@ -162,10 +183,23 @@ def read(
     fill_merged: bool = False,
 ) -> dict[str, list[Any]]: ...
 
+def read_arrow(
+    source: Source,
+    sheet: int | str = 0,
+    *,
+    header: bool = True,
+    start_row: int = 0,
+    end_row: int | None = None,
+    columns: ColSpec | None = None,
+    skip_empty: bool = False,
+    dates: bool = True,
+    fill_merged: bool = False,
+) -> ArrowTable: ...
+
 @overload
 def write(
     target: PathLike,
-    data: Mapping[str, Any] | Iterable[Iterable[Any]],
+    data: Any,
     *,
     sheet: str = "Sheet1",
     headers: Sequence[str] | None = None,
@@ -181,7 +215,7 @@ def write(
 @overload
 def write(
     target: None,
-    data: Mapping[str, Any] | Iterable[Iterable[Any]],
+    data: Any,
     *,
     sheet: str = "Sheet1",
     headers: Sequence[str] | None = None,
