@@ -10,6 +10,7 @@ use memchr::{memchr, memchr2};
 pub struct SheetInfo {
     pub name: String,
     pub path: String,
+    pub state: String,
 }
 
 #[derive(Debug, Clone)]
@@ -18,6 +19,7 @@ pub struct WorkbookMeta {
     pub is_1904: bool,
     pub sst_path: Option<String>,
     pub styles_path: Option<String>,
+    pub defined_names: Vec<(String, String)>,
 }
 
 /// Extract an attribute value (unquoted raw slice) from an XML opening tag slice (between `<` and `>`).
@@ -133,6 +135,7 @@ pub fn parse_workbook_meta(workbook_xml: &[u8], rels_xml: Option<&[u8]>) -> Resu
 
     let mut is_1904 = false;
     let mut sheets = Vec::new();
+    let mut defined_names = Vec::new();
     let mut pos = 0;
 
     while let Some(lt) = memchr(b'<', &workbook_xml[pos..]) {
@@ -142,6 +145,10 @@ pub fn parse_workbook_meta(workbook_xml: &[u8], rels_xml: Option<&[u8]>) -> Resu
         };
         let tag = &workbook_xml[start..start + gt];
         pos = start + gt + 1;
+
+        if tag.starts_with(b"/") {
+            continue;
+        }
 
         match tag_local_name(tag) {
             b"workbookPr" => {
@@ -154,6 +161,9 @@ pub fn parse_workbook_meta(workbook_xml: &[u8], rels_xml: Option<&[u8]>) -> Resu
                     continue;
                 };
                 let name = unescape_xml(name_raw).into_owned();
+                let state = find_attr(tag, b"state")
+                    .map(|b| unescape_xml(b).into_owned())
+                    .unwrap_or_else(|| "visible".to_owned());
                 let rid = find_attr(tag, b"r:id")
                     .or_else(|| find_attr(tag, b"id"))
                     .map(|b| unescape_xml(b).into_owned());
@@ -161,7 +171,19 @@ pub fn parse_workbook_meta(workbook_xml: &[u8], rels_xml: Option<&[u8]>) -> Resu
                     .as_deref()
                     .and_then(|id| rel_targets.get(id).cloned())
                     .unwrap_or_else(|| format!("xl/worksheets/sheet{}.xml", sheets.len() + 1));
-                sheets.push(SheetInfo { name, path });
+                sheets.push(SheetInfo { name, path, state });
+            }
+            b"definedName" if !tag.ends_with(b"/") => {
+                if let Some(name_raw) = find_attr(tag, b"name") {
+                    if let Some(next_lt) = memchr(b'<', &workbook_xml[pos..]) {
+                        let val_raw = &workbook_xml[pos..pos + next_lt];
+                        defined_names.push((
+                            unescape_xml(name_raw).into_owned(),
+                            unescape_xml(val_raw).into_owned(),
+                        ));
+                        pos += next_lt;
+                    }
+                }
             }
             _ => {}
         }
@@ -176,6 +198,7 @@ pub fn parse_workbook_meta(workbook_xml: &[u8], rels_xml: Option<&[u8]>) -> Resu
         is_1904,
         sst_path,
         styles_path,
+        defined_names,
     })
 }
 

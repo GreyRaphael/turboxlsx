@@ -3,10 +3,14 @@ pub mod sheet;
 pub mod sst;
 
 use crate::error::{Result, TurboError};
-use crate::reader::metadata::{parse_date_styles, parse_workbook_meta, WorkbookMeta};
+use crate::reader::metadata::{
+    parse_date_styles, parse_dimension_hint, parse_workbook_meta, tag_local_name, WorkbookMeta,
+};
 use crate::reader::sheet::{ParsedCell, ParsedRow, ReadOptions, SheetScanner};
 use crate::reader::sst::{parse_shared_strings, SharedStrings};
 use crate::zip_io::{IndexedZip, ZipSource};
+use memchr::memchr;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -44,8 +48,87 @@ impl WorkbookReader {
         self.meta.sheets.iter().map(|s| s.name.as_str()).collect()
     }
 
+    pub fn sheet_states(&self) -> Vec<(&str, &str)> {
+        self.meta
+            .sheets
+            .iter()
+            .map(|s| (s.name.as_str(), s.state.as_str()))
+            .collect()
+    }
+
+    pub fn defined_names(&self) -> &[(String, String)] {
+        &self.meta.defined_names
+    }
+
     pub fn sheet_count(&self) -> usize {
         self.meta.sheets.len()
+    }
+
+    /// Fast `<dimension ref="..."/>` probe (stops immediately before `<sheetData>`, < 1 ms).
+    pub fn sheet_dimension(&self, sheet_idx: usize) -> Result<Option<(usize, usize)>> {
+        let len = self.meta.sheets.len();
+        let sheet = self
+            .meta
+            .sheets
+            .get(sheet_idx)
+            .ok_or_else(|| TurboError::index(format!("Sheet index {sheet_idx} out of range (0..{len})")))?;
+        let mut stream = self.zip.open_entry_stream(&sheet.path)?;
+        let mut buf = vec![0u8; 8192];
+        let mut filled = 0usize;
+        let mut pos = 0usize;
+
+        loop {
+            if filled == buf.len() {
+                buf.resize(buf.len() * 2, 0);
+            }
+            let n = stream.read(&mut buf[filled..])?;
+            if n == 0 {
+                return Ok(None);
+            }
+            filled += n;
+            while let Some(lt_rel) = memchr(b'<', &buf[pos..filled]) {
+                let lt = pos + lt_rel;
+                let Some(gt_rel) = memchr(b'>', &buf[lt + 1..filled]) else {
+                    pos = lt;
+                    break;
+                };
+                let tag = &buf[lt + 1..lt + 1 + gt_rel];
+                pos = lt + 1 + gt_rel + 1;
+                if tag.starts_with(b"/") {
+                    continue;
+                }
+                match tag_local_name(tag) {
+                    b"dimension" => return Ok(parse_dimension_hint(tag)),
+                    b"sheetData" => return Ok(None),
+                    _ => {}
+                }
+            }
+            if filled > 128 * 1024 {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Read a single row (early-exit) and return its cells as strings for header name resolution.
+    pub fn read_header_strings(&self, sheet_idx: usize, row_idx: usize) -> Result<Vec<String>> {
+        let opts = ReadOptions {
+            start_row: row_idx,
+            end_row: Some(row_idx + 1),
+            columns: None,
+            skip_empty: false,
+            dates: false,
+        };
+        let mut scanner = self.open_sheet_scanner(sheet_idx, opts)?;
+        let Some(row) = scanner.next_row()? else {
+            return Ok(Vec::new());
+        };
+        let need_sst = row.cells.iter().any(|c| matches!(c, ParsedCell::Sst(_)));
+        let sst = if need_sst { Some(self.sst()) } else { None };
+        Ok(row
+            .cells
+            .iter()
+            .map(|cell| cell_to_header_string(cell, sst))
+            .collect())
     }
 
     pub fn resolve_sheet_index_by_name(&self, name: &str) -> Result<usize> {
@@ -145,6 +228,25 @@ impl WorkbookReader {
             }
         }
         Ok((rows, max_col))
+    }
+}
+
+pub fn cell_to_header_string(cell: &ParsedCell, sst: Option<&SharedStrings>) -> String {
+    match cell {
+        ParsedCell::Empty => String::new(),
+        ParsedCell::Str(s) => s.clone(),
+        ParsedCell::Sst(si) => sst
+            .and_then(|table| table.get(*si as usize))
+            .unwrap_or("")
+            .to_owned(),
+        ParsedCell::Int(v) => v.to_string(),
+        ParsedCell::Float(v) => v.to_string(),
+        ParsedCell::Bool(b) => b.to_string(),
+        ParsedCell::Date(dt) => {
+            let mut s = String::with_capacity(26);
+            dt.format_iso(&mut s);
+            s
+        }
     }
 }
 

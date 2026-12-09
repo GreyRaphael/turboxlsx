@@ -34,7 +34,7 @@ def read(
     header: bool = True,
     start_row: int = 0,
     end_row: int | None = None,
-    columns: Sequence[int] | None = None,
+    columns: Sequence[int | str] | None = None,
     skip_empty: bool = False,
     as_columns: bool = False,
     dates: bool = True,

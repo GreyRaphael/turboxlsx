@@ -230,3 +230,40 @@ def test_reader_close_releases_mmap_handle(tmp_path: Path):
     # On Windows, unlinking succeeds only if Mmap was actually dropped while wb/ws stay in scope
     path.unlink()
     assert not path.exists()
+
+
+def test_metadata_inspection_and_column_name_projection(tmp_path: Path):
+    path = tmp_path / "meta.xlsx"
+    wb = xlsxwriter.Workbook(str(path))
+    ws1 = wb.add_worksheet("Main")
+    ws1.write_row(0, 0, ["id", "name", "amount", "flag"])
+    for i in range(1, 21):
+        ws1.write_row(i, 0, [i, f"u{i}", i * 1.5, i % 2 == 0])
+    ws2 = wb.add_worksheet("Secret")
+    ws2.hide()
+    ws2.write_row(0, 0, ["x"])
+    wb.define_name("TaxRate", "=Main!$C$2")
+    wb.close()
+
+    with tx.open(path) as r:
+        assert r.sheet_states == {"Main": "visible", "Secret": "hidden"}
+        assert r.defined_names == {"TaxRate": "Main!$C$2"}
+        ws = r["Main"]
+        assert ws.shape == (21, 4)
+        assert ws.headers == ["id", "name", "amount", "flag"]
+
+        # Project by column names (and mixed int + str)
+        cols = ws.read_columns(columns=["amount", "id"])
+        assert list(cols.keys()) == ["amount", "id"]
+        assert cols["id"][:3] == [1, 2, 3]
+        assert cols["amount"][:3] == [1.5, 3.0, 4.5]
+
+        rows = ws.read_rows(end_row=4, columns=[0, "flag"])
+        assert rows == [["id", "flag"], [1, False], [2, True], [3, False]]
+
+        batches = list(ws.iter_rows(batch_size=10, columns=["name"]))
+        assert sum(len(b) for b in batches) == 21
+        assert batches[0][1] == ["u1"]
+
+        with pytest.raises(ValueError, match="not found"):
+            ws.read_rows(columns=["nonexistent"])

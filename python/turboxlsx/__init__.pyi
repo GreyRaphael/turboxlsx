@@ -12,15 +12,21 @@ class RowBatchIterator(Iterator[list[list[Any]]]):
     def __iter__(self) -> RowBatchIterator: ...
     def __next__(self) -> list[list[Any]]: ...
 
+ColSpec = Sequence[int | str]
+
 class SheetReader:
     @property
     def name(self) -> str: ...
+    @property
+    def shape(self) -> tuple[int, int] | None: ...
+    @property
+    def headers(self) -> list[Any]: ...
     def read_rows(
         self,
         *,
         start_row: int = 0,
         end_row: int | None = None,
-        columns: Sequence[int] | None = None,
+        columns: ColSpec | None = None,
         skip_empty: bool = False,
         dates: bool = True,
     ) -> list[list[Any]]: ...
@@ -30,7 +36,7 @@ class SheetReader:
         header: bool = True,
         start_row: int = 0,
         end_row: int | None = None,
-        columns: Sequence[int] | None = None,
+        columns: ColSpec | None = None,
         skip_empty: bool = False,
         dates: bool = True,
     ) -> dict[str, list[Any]]: ...
@@ -40,7 +46,7 @@ class SheetReader:
         batch_size: int = 4096,
         start_row: int = 0,
         end_row: int | None = None,
-        columns: Sequence[int] | None = None,
+        columns: ColSpec | None = None,
         skip_empty: bool = False,
         dates: bool = True,
     ) -> RowBatchIterator: ...
@@ -49,6 +55,10 @@ class Reader:
     def __init__(self, source: Source) -> None: ...
     @property
     def sheet_names(self) -> list[str]: ...
+    @property
+    def sheet_states(self) -> dict[str, str]: ...
+    @property
+    def defined_names(self) -> dict[str, str]: ...
     def __len__(self) -> int: ...
     def __getitem__(self, key: int | str) -> SheetReader: ...
     def sheet(self, key: int | str) -> SheetReader: ...
@@ -90,7 +100,7 @@ def read(
     header: bool = True,
     start_row: int = 0,
     end_row: int | None = None,
-    columns: Sequence[int] | None = None,
+    columns: ColSpec | None = None,
     skip_empty: bool = False,
     as_columns: Literal[False] = False,
     dates: bool = True,
@@ -104,7 +114,7 @@ def read(
     header: bool = True,
     start_row: int = 0,
     end_row: int | None = None,
-    columns: Sequence[int] | None = None,
+    columns: ColSpec | None = None,
     skip_empty: bool = False,
     as_columns: Literal[True],
     dates: bool = True,

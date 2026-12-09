@@ -143,6 +143,68 @@ fn resolve_sheet_key(wb: &WorkbookReader, key: &Bound<'_, PyAny>) -> PyResult<us
     ))
 }
 
+enum ColSelector {
+    Index(usize),
+    Name(String),
+}
+
+fn parse_col_selectors(cols_obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<ColSelector>>> {
+    let Some(obj) = cols_obj else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for item_res in obj.try_iter()? {
+        let item = item_res?;
+        if let Ok(s) = item.cast::<PyString>() {
+            out.push(ColSelector::Name(s.to_str()?.to_owned()));
+        } else if let Ok(i) = item.extract::<usize>() {
+            out.push(ColSelector::Index(i));
+        } else {
+            return Err(PyTypeError::new_err(
+                "columns elements must be non-negative int indices or str header names",
+            ));
+        }
+    }
+    Ok(Some(out))
+}
+
+fn resolve_col_selectors(
+    wb: &WorkbookReader,
+    sheet_idx: usize,
+    header_row: usize,
+    selectors: Option<Vec<ColSelector>>,
+) -> Result<Option<Vec<usize>>, TurboError> {
+    let Some(sels) = selectors else {
+        return Ok(None);
+    };
+    let has_names = sels.iter().any(|s| matches!(s, ColSelector::Name(_)));
+    if !has_names {
+        return Ok(Some(
+            sels.into_iter()
+                .map(|s| match s {
+                    ColSelector::Index(i) => i,
+                    ColSelector::Name(_) => unreachable!(),
+                })
+                .collect(),
+        ));
+    }
+    let headers = wb.read_header_strings(sheet_idx, header_row)?;
+    let mut indices = Vec::with_capacity(sels.len());
+    for sel in sels {
+        match sel {
+            ColSelector::Index(i) => indices.push(i),
+            ColSelector::Name(name) => {
+                let idx = headers
+                    .iter()
+                    .position(|h| h == &name)
+                    .ok_or_else(|| TurboError::value(format!("Column '{name}' not found in header row")))?;
+                indices.push(idx);
+            }
+        }
+    }
+    Ok(Some(indices))
+}
+
 #[pyclass(name = "Reader")]
 pub struct PyReader {
     wb: SharedWorkbook,
@@ -164,6 +226,26 @@ impl PyReader {
     fn sheet_names(&self) -> PyResult<Vec<String>> {
         let wb = get_open_wb(&self.wb)?;
         Ok(wb.sheet_names().into_iter().map(str::to_owned).collect())
+    }
+
+    #[getter]
+    fn sheet_states<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let wb = get_open_wb(&self.wb)?;
+        let dict = PyDict::new(py);
+        for (name, state) in wb.sheet_states() {
+            dict.set_item(name, state)?;
+        }
+        Ok(dict)
+    }
+
+    #[getter]
+    fn defined_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let wb = get_open_wb(&self.wb)?;
+        let dict = PyDict::new(py);
+        for (name, formula) in wb.defined_names() {
+            dict.set_item(name, formula)?;
+        }
+        Ok(dict)
     }
 
     fn __len__(&self) -> PyResult<usize> {
@@ -231,27 +313,75 @@ impl PySheetReader {
         Ok(wb.sheet_name(self.sheet_idx)?.to_owned())
     }
 
+    /// Fast `(rows, cols)` estimate from `<dimension ref="..."/>` without scanning sheet data.
+    #[getter]
+    fn shape(&self, py: Python<'_>) -> PyResult<Option<(usize, usize)>> {
+        let wb = get_open_wb(&self.wb)?;
+        let idx = self.sheet_idx;
+        Ok(py.detach(move || wb.sheet_dimension(idx))?)
+    }
+
+    /// Instant read of the first row (row 0) via early-exit streaming.
+    #[getter]
+    fn headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let wb = get_open_wb(&self.wb)?;
+        let wb_bg = Arc::clone(&wb);
+        let idx = self.sheet_idx;
+        let row = py.detach(move || {
+            let opts = ReadOptions {
+                start_row: 0,
+                end_row: Some(1),
+                columns: None,
+                skip_empty: false,
+                dates: true,
+            };
+            let mut scanner = wb_bg.open_sheet_scanner(idx, opts)?;
+            let row = scanner.next_row()?;
+            if let Some(ref r) = row {
+                if r.cells.iter().any(|c| matches!(c, ParsedCell::Sst(_))) {
+                    let _ = wb_bg.sst();
+                }
+            }
+            Ok::<_, TurboError>(row)
+        })?;
+        let Some(row) = row else {
+            return Ok(PyList::empty(py));
+        };
+        let mut cache = self
+            .sst_cache
+            .lock()
+            .map_err(|_| TurboError::value("SST cache lock poisoned"))?;
+        let sst = wb.sst();
+        let mut objs = Vec::with_capacity(row.cells.len());
+        for cell in &row.cells {
+            objs.push(cell_to_py(py, cell, sst, &mut cache)?);
+        }
+        PyList::new(py, objs)
+    }
+
     #[pyo3(signature = (*, start_row=0, end_row=None, columns=None, skip_empty=false, dates=true))]
     fn read_rows<'py>(
         &self,
         py: Python<'py>,
         start_row: usize,
         end_row: Option<usize>,
-        columns: Option<Vec<usize>>,
+        columns: Option<&Bound<'_, PyAny>>,
         skip_empty: bool,
         dates: bool,
     ) -> PyResult<Bound<'py, PyList>> {
-        let opts = ReadOptions {
-            start_row,
-            end_row,
-            columns,
-            skip_empty,
-            dates,
-        };
+        let selectors = parse_col_selectors(columns)?;
         let wb = get_open_wb(&self.wb)?;
         let wb_bg = Arc::clone(&wb);
         let idx = self.sheet_idx;
         let rows = py.detach(move || {
+            let resolved_cols = resolve_col_selectors(&wb_bg, idx, start_row, selectors)?;
+            let opts = ReadOptions {
+                start_row,
+                end_row,
+                columns: resolved_cols,
+                skip_empty,
+                dates,
+            };
             let (rows, _) = wb_bg.read_all_rows(idx, opts)?;
             // Warm up SST while still off-GIL if any SST cell exists
             if rows.iter().any(|r| r.cells.iter().any(|c| matches!(c, ParsedCell::Sst(_)))) {
@@ -270,21 +400,23 @@ impl PySheetReader {
         header: bool,
         start_row: usize,
         end_row: Option<usize>,
-        columns: Option<Vec<usize>>,
+        columns: Option<&Bound<'_, PyAny>>,
         skip_empty: bool,
         dates: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let opts = ReadOptions {
-            start_row,
-            end_row,
-            columns,
-            skip_empty,
-            dates,
-        };
+        let selectors = parse_col_selectors(columns)?;
         let wb = get_open_wb(&self.wb)?;
         let wb_bg = Arc::clone(&wb);
         let idx = self.sheet_idx;
         let (rows, width) = py.detach(move || {
+            let resolved_cols = resolve_col_selectors(&wb_bg, idx, start_row, selectors)?;
+            let opts = ReadOptions {
+                start_row,
+                end_row,
+                columns: resolved_cols,
+                skip_empty,
+                dates,
+            };
             let res = wb_bg.read_all_rows(idx, opts)?;
             if res.0.iter().any(|r| r.cells.iter().any(|c| matches!(c, ParsedCell::Sst(_)))) {
                 let _ = wb_bg.sst();
@@ -349,24 +481,30 @@ impl PySheetReader {
         batch_size: usize,
         start_row: usize,
         end_row: Option<usize>,
-        columns: Option<Vec<usize>>,
+        columns: Option<&Bound<'_, PyAny>>,
         skip_empty: bool,
         dates: bool,
     ) -> PyResult<PyRowBatchIterator> {
         if batch_size == 0 {
             return Err(PyValueError::new_err("batch_size must be > 0"));
         }
-        let opts = ReadOptions {
-            start_row,
-            end_row,
-            columns: columns.clone(),
-            skip_empty,
-            dates,
-        };
+        let selectors = parse_col_selectors(columns)?;
         let wb = get_open_wb(&self.wb)?;
         let wb_bg = Arc::clone(&wb);
         let idx = self.sheet_idx;
-        let scanner = py.detach(move || wb_bg.open_sheet_scanner(idx, opts))?;
+        let (scanner, fixed_width) = py.detach(move || {
+            let resolved_cols = resolve_col_selectors(&wb_bg, idx, start_row, selectors)?;
+            let fixed_width = resolved_cols.as_ref().map(Vec::len);
+            let opts = ReadOptions {
+                start_row,
+                end_row,
+                columns: resolved_cols,
+                skip_empty,
+                dates,
+            };
+            let scanner = wb_bg.open_sheet_scanner(idx, opts)?;
+            Ok::<_, TurboError>((scanner, fixed_width))
+        })?;
         Ok(PyRowBatchIterator {
             sst_cache: Arc::clone(&self.sst_cache),
             state: Mutex::new(Some(BatchState {
@@ -374,7 +512,7 @@ impl PySheetReader {
                 scanner,
                 expected_row: start_row,
                 skip_empty,
-                fixed_width: columns.as_ref().map(Vec::len),
+                fixed_width,
                 max_col_seen: 0,
                 pending_row: None,
                 finished: false,
