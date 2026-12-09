@@ -38,6 +38,7 @@ def read(
     skip_empty: bool = False,
     as_columns: bool = False,
     dates: bool = True,
+    fill_merged: bool = False,
 ) -> list[list[Any]] | dict[str, Any]:
     """Read a worksheet (or all sheets in parallel when ``sheet=None``) from an .xlsx file or bytes.
 
@@ -54,6 +55,7 @@ def read(
                 end_row=end_row,
                 skip_empty=skip_empty,
                 dates=dates,
+                fill_merged=fill_merged,
             )
         cols_arg = list(columns) if columns is not None else None
         ws = wb[sheet]
@@ -65,6 +67,7 @@ def read(
                 columns=cols_arg,
                 skip_empty=skip_empty,
                 dates=dates,
+                fill_merged=fill_merged,
             )
         return ws.read_rows(
             start_row=start_row,
@@ -72,6 +75,7 @@ def read(
             columns=cols_arg,
             skip_empty=skip_empty,
             dates=dates,
+            fill_merged=fill_merged,
         )
 
 

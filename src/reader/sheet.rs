@@ -37,6 +37,7 @@ pub struct ReadOptions {
     pub columns: Option<Vec<usize>>,
     pub skip_empty: bool,
     pub dates: bool,
+    pub fill_merged: bool,
 }
 
 impl Default for ReadOptions {
@@ -47,6 +48,7 @@ impl Default for ReadOptions {
             columns: None,
             skip_empty: false,
             dates: true,
+            fill_merged: false,
         }
     }
 }
@@ -199,6 +201,37 @@ impl SheetScanner {
                 return Ok(None);
             }
         }
+    }
+
+    /// Scan the remaining stream (after `</sheetData>` or early stop) for `<mergeCells>`.
+    /// Returns 0-based inclusive `(start_row, start_col, end_row, end_col)` ranges.
+    pub fn scan_merged_cells(&mut self) -> Result<Vec<(usize, usize, usize, usize)>> {
+        let mut merges = Vec::new();
+        let mut in_merge_cells = false;
+
+        while let Some((t_start, t_end)) = self.next_tag_range()? {
+            let tag = &self.buf[t_start..t_end];
+            if tag.starts_with(b"/") {
+                if in_merge_cells && tag_local_name(&tag[1..]) == b"mergeCells" {
+                    break;
+                }
+                continue;
+            }
+            let name = tag_local_name(tag);
+            if name == b"mergeCells" {
+                if tag.ends_with(b"/") {
+                    break;
+                }
+                in_merge_cells = true;
+            } else if in_merge_cells && name == b"mergeCell" {
+                if let Some(r_val) = find_attr(tag, b"ref") {
+                    if let Some(range) = parse_merge_ref(r_val) {
+                        merges.push(range);
+                    }
+                }
+            }
+        }
+        Ok(merges)
     }
 
     /// Read the next matching row within `[start_row, end_row)`. Returns `Ok(None)` at EOF / early stop.
@@ -432,6 +465,14 @@ impl SheetScanner {
         }
         Ok(value)
     }
+}
+
+#[inline]
+fn parse_merge_ref(s: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    let colon = memchr(b':', s)?;
+    let (r1, c1) = parse_cell_ref(&s[..colon])?;
+    let (r2, c2) = parse_cell_ref(&s[colon + 1..])?;
+    Some((r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
 }
 
 struct CellAttrs<'a> {

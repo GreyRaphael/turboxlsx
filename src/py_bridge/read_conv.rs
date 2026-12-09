@@ -322,7 +322,7 @@ impl PyReader {
     }
 
     /// Read all (or selected) sheets in parallel across CPU cores via `rayon`.
-    #[pyo3(signature = (*, sheets=None, header=true, as_columns=false, start_row=0, end_row=None, skip_empty=false, dates=true))]
+    #[pyo3(signature = (*, sheets=None, header=true, as_columns=false, start_row=0, end_row=None, skip_empty=false, dates=true, fill_merged=false))]
     #[allow(clippy::too_many_arguments)]
     fn read_all<'py>(
         &self,
@@ -334,6 +334,7 @@ impl PyReader {
         end_row: Option<usize>,
         skip_empty: bool,
         dates: bool,
+        fill_merged: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let wb = get_open_wb(&self.wb)?;
         let indices: Vec<usize> = match sheets {
@@ -352,6 +353,7 @@ impl PyReader {
             columns: None,
             skip_empty,
             dates,
+            fill_merged,
         };
         let wb_bg = Arc::clone(&wb);
         let parsed = py.detach(move || wb_bg.read_sheets_parallel(&indices, &opts))?;
@@ -424,6 +426,14 @@ impl PySheetReader {
         Ok(py.detach(move || wb.sheet_dimension(idx))?)
     }
 
+    /// Return 0-based inclusive `(start_row, start_col, end_row, end_col)` merged cell ranges.
+    #[getter]
+    fn merged_cells(&self, py: Python<'_>) -> PyResult<Vec<(usize, usize, usize, usize)>> {
+        let wb = get_open_wb(&self.wb)?;
+        let idx = self.sheet_idx;
+        Ok(py.detach(move || wb.merged_cells(idx))?)
+    }
+
     /// Instant read of the first row (row 0) via early-exit streaming.
     #[getter]
     fn headers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
@@ -437,6 +447,7 @@ impl PySheetReader {
                 columns: None,
                 skip_empty: false,
                 dates: true,
+                fill_merged: false,
             };
             let mut scanner = wb_bg.open_sheet_scanner(idx, opts)?;
             let row = scanner.next_row()?;
@@ -462,7 +473,8 @@ impl PySheetReader {
         PyList::new(py, objs)
     }
 
-    #[pyo3(signature = (*, start_row=0, end_row=None, columns=None, skip_empty=false, dates=true))]
+    #[pyo3(signature = (*, start_row=0, end_row=None, columns=None, skip_empty=false, dates=true, fill_merged=false))]
+    #[allow(clippy::too_many_arguments)]
     fn read_rows<'py>(
         &self,
         py: Python<'py>,
@@ -471,6 +483,7 @@ impl PySheetReader {
         columns: Option<&Bound<'_, PyAny>>,
         skip_empty: bool,
         dates: bool,
+        fill_merged: bool,
     ) -> PyResult<Bound<'py, PyList>> {
         let selectors = parse_col_selectors(columns)?;
         let wb = get_open_wb(&self.wb)?;
@@ -484,6 +497,7 @@ impl PySheetReader {
                 columns: resolved_cols,
                 skip_empty,
                 dates,
+                fill_merged,
             };
             let (rows, _) = wb_bg.read_all_rows(idx, opts)?;
             // Warm up SST while still off-GIL if any SST cell exists
@@ -495,7 +509,7 @@ impl PySheetReader {
         rows_to_py_list(py, &rows, wb.sst(), &self.sst_cache)
     }
 
-    #[pyo3(signature = (*, header=true, start_row=0, end_row=None, columns=None, skip_empty=false, dates=true))]
+    #[pyo3(signature = (*, header=true, start_row=0, end_row=None, columns=None, skip_empty=false, dates=true, fill_merged=false))]
     #[allow(clippy::too_many_arguments)]
     fn read_columns<'py>(
         &self,
@@ -506,6 +520,7 @@ impl PySheetReader {
         columns: Option<&Bound<'_, PyAny>>,
         skip_empty: bool,
         dates: bool,
+        fill_merged: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         let selectors = parse_col_selectors(columns)?;
         let wb = get_open_wb(&self.wb)?;
@@ -519,6 +534,7 @@ impl PySheetReader {
                 columns: resolved_cols,
                 skip_empty,
                 dates,
+                fill_merged,
             };
             let res = wb_bg.read_all_rows(idx, opts)?;
             if res.0.iter().any(|r| r.cells.iter().any(|c| matches!(c, ParsedCell::Sst(_)))) {
@@ -558,6 +574,7 @@ impl PySheetReader {
                 columns: resolved_cols,
                 skip_empty,
                 dates,
+                fill_merged: false,
             };
             let scanner = wb_bg.open_sheet_scanner(idx, opts)?;
             Ok::<_, TurboError>((scanner, fixed_width))

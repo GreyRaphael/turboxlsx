@@ -20,6 +20,8 @@ class SheetReader:
     @property
     def shape(self) -> tuple[int, int] | None: ...
     @property
+    def merged_cells(self) -> list[tuple[int, int, int, int]]: ...
+    @property
     def headers(self) -> list[Any]: ...
     def read_rows(
         self,
@@ -29,6 +31,7 @@ class SheetReader:
         columns: ColSpec | None = None,
         skip_empty: bool = False,
         dates: bool = True,
+        fill_merged: bool = False,
     ) -> list[list[Any]]: ...
     def read_columns(
         self,
@@ -39,6 +42,7 @@ class SheetReader:
         columns: ColSpec | None = None,
         skip_empty: bool = False,
         dates: bool = True,
+        fill_merged: bool = False,
     ) -> dict[str, list[Any]]: ...
     def iter_rows(
         self,
@@ -72,6 +76,7 @@ class Reader:
         end_row: int | None = None,
         skip_empty: bool = False,
         dates: bool = True,
+        fill_merged: bool = False,
     ) -> dict[str, Any]: ...
     def close(self) -> None: ...
     def __enter__(self) -> Reader: ...
@@ -124,6 +129,7 @@ def read(
     skip_empty: bool = False,
     as_columns: bool = False,
     dates: bool = True,
+    fill_merged: bool = False,
 ) -> dict[str, Any]: ...
 
 @overload
@@ -138,21 +144,8 @@ def read(
     skip_empty: bool = False,
     as_columns: Literal[False] = False,
     dates: bool = True,
+    fill_merged: bool = False,
 ) -> list[list[Any]]: ...
-
-@overload
-def read(
-    source: Source,
-    sheet: None,
-    *,
-    header: bool = True,
-    start_row: int = 0,
-    end_row: int | None = None,
-    columns: ColSpec | None = None,
-    skip_empty: bool = False,
-    as_columns: bool = False,
-    dates: bool = True,
-) -> dict[str, Any]: ...
 
 @overload
 def read(
@@ -166,6 +159,7 @@ def read(
     skip_empty: bool = False,
     as_columns: Literal[True],
     dates: bool = True,
+    fill_merged: bool = False,
 ) -> dict[str, list[Any]]: ...
 
 @overload

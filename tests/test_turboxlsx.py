@@ -335,3 +335,40 @@ def test_parallel_read_all_sheets():
         assert list(sel.keys()) == ["S3", "S1"]
         assert sel["S3"] == {"flag": [True, False]}
         assert sel["S1"] == {"a": [1, 2, 3], "b": ["x", "y", "z"]}
+
+
+def test_merged_cells_and_fill_merged(tmp_path: Path):
+    path = tmp_path / "merged.xlsx"
+    wb = xlsxwriter.Workbook(str(path))
+    ws = wb.add_worksheet("Report")
+    ws.write_row(0, 0, ["Dept", "Team", "Val"])
+    ws.merge_range("A2:A4", "Engineering")
+    ws.write_row(1, 1, ["Core", 10])
+    ws.write_row(2, 1, ["Data", 20])
+    ws.write_row(3, 1, ["Infra", 30])
+    ws.merge_range("B5:C5", "Total")
+    wb.close()
+
+    with tx.open(path) as r:
+        assert r["Report"].merged_cells == [(1, 0, 3, 0), (4, 1, 4, 2)]
+
+    raw_rows = tx.read(path, fill_merged=False)
+    assert raw_rows[2][0] is None
+    assert raw_rows[3][0] is None
+
+    filled_rows = tx.read(path, fill_merged=True)
+    assert filled_rows == [
+        ["Dept", "Team", "Val"],
+        ["Engineering", "Core", 10],
+        ["Engineering", "Data", 20],
+        ["Engineering", "Infra", 30],
+        [None, "Total", "Total"],
+    ]
+
+    # Column projection + fill_merged
+    cols = tx.read(path, columns=["Dept", "Team"], as_columns=True, fill_merged=True)
+    assert cols["Dept"] == ["Engineering", "Engineering", "Engineering", None]
+    assert cols["Team"] == ["Core", "Data", "Infra", "Total"]
+
+    cols_all = tx.read(path, as_columns=True, fill_merged=True)
+    assert cols_all["Val"] == [10, 20, 30, "Total"]

@@ -118,6 +118,7 @@ impl WorkbookReader {
             columns: None,
             skip_empty: false,
             dates: false,
+            fill_merged: false,
         };
         let mut scanner = self.open_sheet_scanner(sheet_idx, opts)?;
         let Some(row) = scanner.next_row()? else {
@@ -193,11 +194,20 @@ impl WorkbookReader {
         Ok(SheetScanner::new(stream, date_xfs, self.meta.is_1904, opts))
     }
 
+    /// Parse `<mergeCells>` ranges `(start_row, start_col, end_row, end_col)` (0-based inclusive).
+    pub fn merged_cells(&self, sheet_idx: usize) -> Result<Vec<(usize, usize, usize, usize)>> {
+        let mut scanner = self.open_sheet_scanner(sheet_idx, ReadOptions::default())?;
+        scanner.scan_merged_cells()
+    }
+
     /// Read all rows matching `opts`, filling missing sparse intermediate rows when `skip_empty == false`.
     pub fn read_all_rows(&self, sheet_idx: usize, opts: ReadOptions) -> Result<(Vec<ParsedRow>, usize)> {
         let skip_empty = opts.skip_empty;
         let start_row = opts.start_row;
-        let fixed_width = opts.columns.as_ref().map(Vec::len);
+        let end_row = opts.end_row;
+        let fill_merged = opts.fill_merged;
+        let cols_proj = opts.columns.clone();
+        let fixed_width = cols_proj.as_ref().map(Vec::len);
         let mut scanner = self.open_sheet_scanner(sheet_idx, opts)?;
         let mut rows = Vec::new();
         let mut max_col = fixed_width.unwrap_or(0);
@@ -218,6 +228,19 @@ impl WorkbookReader {
             }
             expected_row = row.row_idx + 1;
             rows.push(row);
+        }
+
+        if fill_merged {
+            let merges = scanner.scan_merged_cells()?;
+            apply_merged_cells(
+                &mut rows,
+                &mut max_col,
+                &merges,
+                start_row,
+                end_row,
+                cols_proj.as_deref(),
+                skip_empty,
+            );
         }
 
         // Pad rows to rectangular width
@@ -266,6 +289,92 @@ impl WorkbookReader {
             let _ = self.sst();
         }
         Ok(results)
+    }
+}
+
+fn apply_merged_cells(
+    rows: &mut Vec<ParsedRow>,
+    max_col: &mut usize,
+    merges: &[(usize, usize, usize, usize)],
+    start_row: usize,
+    end_row: Option<usize>,
+    cols_proj: Option<&[usize]>,
+    skip_empty: bool,
+) {
+    if merges.is_empty() || rows.is_empty() {
+        return;
+    }
+
+    let map_col = |raw_c: usize| -> Option<usize> {
+        match cols_proj {
+            Some(proj) => proj.iter().position(|&c| c == raw_c),
+            None => Some(raw_c),
+        }
+    };
+
+    for &(r1, c1, r2, c2) in merges {
+        if r2 < start_row {
+            continue;
+        }
+        if let Some(er) = end_row {
+            if r1 >= er {
+                continue;
+            }
+        }
+        let Some(src_col) = map_col(c1) else {
+            continue;
+        };
+        let Ok(src_pos) = rows.binary_search_by_key(&r1, |r| r.row_idx) else {
+            continue;
+        };
+        let Some(val) = rows[src_pos].cells.get(src_col).cloned() else {
+            continue;
+        };
+        if val.is_empty() {
+            continue;
+        }
+
+        let r_start = r1.max(start_row);
+        let r_end = match end_row {
+            Some(er) => r2.min(er.saturating_sub(1)),
+            None => r2,
+        };
+
+        // Ensure trailing rows exist if the merge extends past the last non-empty row
+        if !skip_empty {
+            let last_r = rows.last().map_or(start_row, |r| r.row_idx);
+            if r_end > last_r {
+                for nr in (last_r + 1)..=r_end {
+                    rows.push(ParsedRow {
+                        row_idx: nr,
+                        cells: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        for r in r_start..=r_end {
+            let Ok(pos) = rows.binary_search_by_key(&r, |row| row.row_idx) else {
+                continue;
+            };
+            for raw_c in c1..=c2 {
+                let Some(out_c) = map_col(raw_c) else {
+                    continue;
+                };
+                if r == r1 && out_c == src_col {
+                    continue;
+                }
+                if out_c >= rows[pos].cells.len() {
+                    rows[pos].cells.resize(out_c + 1, ParsedCell::Empty);
+                }
+                if rows[pos].cells[out_c].is_empty() {
+                    rows[pos].cells[out_c] = val.clone();
+                }
+                if cols_proj.is_none() && out_c + 1 > *max_col {
+                    *max_col = out_c + 1;
+                }
+            }
+        }
     }
 }
 
@@ -325,6 +434,7 @@ mod tests {
             columns: Some(vec![0, 3]),
             skip_empty: false,
             dates: true,
+            fill_merged: false,
         };
         let (rows, width) = reader.read_all_rows(0, opts).unwrap();
         assert_eq!(width, 2);
