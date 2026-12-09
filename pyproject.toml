@@ -4,14 +4,18 @@ build-backend = "maturin"
 
 [project]
 name = "turboxlsx"
-requires-python = ">=3.8"
+requires-python = ">=3.12"
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
-    "Programming Language :: Python :: Implementation :: PyPy",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
 dynamic = ["version"]
+
 [tool.maturin]
+python-source = "python"
+module-name = "turboxlsx._turboxlsx"
 features = ["pyo3/extension-module"]
 
 [project.urls]
