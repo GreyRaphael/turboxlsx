@@ -1,12 +1,12 @@
 # turboxlsx
 
-**简体中文** | [English](README-en.md)
+**简体中文** | [English](https://github.com/GreyRaphael/turboxlsx/blob/main/README-en.md)
 
 基于 Rust 打造的高性能 Python 3.12+ `.xlsx` 读写库（`pyo3` `abi3-py312`、`rawzip`、`flate2/zlib-rs`、`rayon` 与 SIMD 字节流 XML 解析），专注纯数据场景的极致读写吞吐与低内存占用。
 
 ## 核心特性
 
-- **超高速写入**：列式 SoA 紧凑存储、`PyBuffer` 零拷贝支持（`numpy.ndarray`、`array.array`、`memoryview`）、零堆分配手写 XML 生成（`itoa` + `zmij`）、恒定 $O(1)$ 内存流式行写入，以及基于 `rayon` + `zlib-rs` SIMD 的多 Sheet 并行压缩。
+- **超高速写入**：列式 SoA 紧凑存储、`PyBuffer` 零拷贝支持（`numpy.ndarray`、`array.array`、`memoryview`）、零堆分配手写 XML 生成（`itoa` + `zmij`）、恒定 `O(1)` 内存流式行写入，以及基于 `rayon` + `zlib-rs` SIMD 的多 Sheet 并行压缩。
 - **超高速读取**：惰性秒开元信息（< 1 ms）、按需加载单表、流式行区间早停（`start_row`/`end_row` 读满即停解压）、列投影过滤、共享字符串 `PyUnicode` 复用缓存，支持 `dates=True/False` 自动识别 Excel 日期。
 - **简洁易用的 API**：提供一行式 `read()` / `write()` 快捷函数，以及支持上下文管理器的 `open()` / `Writer()` 流式与多 Sheet 接口，附带完整 `.pyi` 类型提示。
 - **全平台纯 Rust**：零 C 编译器依赖，单个 `abi3-py312` wheel 覆盖 Linux / macOS / Windows（Python 3.12+）。

@@ -4,12 +4,18 @@ build-backend = "maturin"
 
 [project]
 name = "turboxlsx"
+description = "Ultra-fast Python 3.12+ library for reading and writing .xlsx files, powered by Rust"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
+keywords = ["xlsx", "excel", "spreadsheet", "rust", "pyo3", "high-performance"]
 classifiers = [
+    "License :: OSI Approved :: BSD License",
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 dynamic = ["version"]
 
