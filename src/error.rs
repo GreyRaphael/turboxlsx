@@ -1,4 +1,6 @@
+#[cfg(feature = "python")]
 use pyo3::exceptions::{PyIndexError, PyIOError, PyValueError};
+#[cfg(feature = "python")]
 use pyo3::PyErr;
 use std::fmt;
 
@@ -47,6 +49,7 @@ impl From<rawzip::Error> for TurboError {
     }
 }
 
+#[cfg(feature = "python")]
 impl From<TurboError> for PyErr {
     fn from(e: TurboError) -> Self {
         match e {

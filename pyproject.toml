@@ -22,7 +22,7 @@ dynamic = ["version"]
 [tool.maturin]
 python-source = "python"
 module-name = "turboxlsx._turboxlsx"
-features = ["pyo3/extension-module"]
+features = ["python"]
 
 [project.urls]
 Repository = "https://github.com/GreyRaphael/turboxlsx"

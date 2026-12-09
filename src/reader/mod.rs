@@ -24,8 +24,8 @@ pub struct WorkbookReader {
 }
 
 impl WorkbookReader {
-    pub fn open_path(path: &Path) -> Result<Self> {
-        Self::open_source(ZipSource::from_path(path)?)
+    pub fn open_path(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_source(ZipSource::from_path(path.as_ref())?)
     }
 
     pub fn open_bytes(bytes: Vec<u8>) -> Result<Self> {

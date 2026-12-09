@@ -155,6 +155,24 @@ impl WorkbookWriter {
         Ok(())
     }
 
+    /// Append a single row in streaming mode (O(1) uncompressed RAM).
+    pub fn write_row(&mut self, sheet_idx: usize, cells: &[crate::writer::column::CellValue]) -> Result<()> {
+        self.check_open()?;
+        let level = self.compression_level;
+        let nan_policy = self.nan_policy;
+        let WorkbookWriter {
+            ref mut sheets,
+            ref mut sst,
+            ..
+        } = *self;
+        let len = sheets.len();
+        let sheet = sheets
+            .get_mut(sheet_idx)
+            .ok_or_else(|| TurboError::index(format!("Sheet index {sheet_idx} out of range (0..{len})")))?;
+        let state = sheet.ensure_streaming(level, nan_policy, sst.as_mut())?;
+        state.write_row_values(cells, sst.as_mut())
+    }
+
     pub fn sheet_mut(&mut self, idx: usize) -> Result<&mut SheetBuilder> {
         let len = self.sheets.len();
         self.sheets
@@ -319,9 +337,9 @@ impl WorkbookWriter {
         Ok(entries)
     }
 
-    pub fn save_to_file(&mut self, path: &Path) -> Result<()> {
+    pub fn save_to_file(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let entries = self.build_entries()?;
-        write_zip_to_file(path, &entries)
+        write_zip_to_file(path.as_ref(), &entries)
     }
 
     pub fn save_to_bytes(&mut self) -> Result<Vec<u8>> {

@@ -3,15 +3,33 @@ name = "turboxlsx"
 version = "2.1.1"
 edition = "2021"
 rust-version = "1.85"
-description = "Ultra-fast Python 3.12+ library for reading and writing .xlsx files, powered by Rust"
+description = "Ultra-fast pure-Rust library (with optional Python bindings) for reading and writing .xlsx files"
 license = "BSD-3-Clause"
+readme = "README-rust.md"
+repository = "https://github.com/GreyRaphael/turboxlsx"
+keywords = ["xlsx", "excel", "spreadsheet", "ooxml", "fast"]
+categories = ["parsing", "encoding"]
+exclude = [
+    "python/",
+    "tests/",
+    "examples/",
+    ".github/",
+    ".cargo/",
+    "pyproject.toml",
+    "README.md",
+    "README-en.md",
+]
 
 [lib]
-name = "_turboxlsx"
-crate-type = ["cdylib"]
+name = "turboxlsx"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
 
 [dependencies]
-pyo3 = { version = "0.30", features = ["abi3-py312", "extension-module"] }
+pyo3 = { version = "0.30", optional = true, features = ["abi3-py312", "extension-module"] }
 rawzip = "0.5"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 crc32fast = "1.5"

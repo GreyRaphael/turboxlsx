@@ -1,6 +1,6 @@
 # turboxlsx
 
-**简体中文** | [English](https://github.com/GreyRaphael/turboxlsx/blob/main/README-en.md)
+**简体中文** | [English](https://github.com/GreyRaphael/turboxlsx/blob/main/README-en.md) | [Rust Crate (`cargo add turboxlsx`)](https://github.com/GreyRaphael/turboxlsx/blob/main/README-rust.md)
 
 基于 Rust 打造的高性能 Python 3.12+ `.xlsx` 读写库（`pyo3` `abi3-py312`、`rawzip`、`flate2/zlib-rs`、`rayon`、SIMD 字节流 XML 解析与零依赖 Arrow C Data Interface），专注纯数据场景的极致读写吞吐与低内存占用。
 

@@ -1,6 +1,6 @@
 # turboxlsx
 
-[简体中文](README.md) | **English**
+[简体中文](README.md) | **English** | [Rust Crate (`cargo add turboxlsx`)](README-rust.md)
 
 High-performance Python 3.12+ library for reading and writing `.xlsx` files, powered by Rust (`pyo3` `abi3-py312`, `rawzip`, `flate2/zlib-rs`, `rayon`, SIMD XML scanning, and zero-dependency Arrow C Data Interface).
 

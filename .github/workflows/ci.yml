@@ -46,7 +46,9 @@ jobs:
         run: |
           rustup component add clippy
           cargo test
+          cargo test --doc
           cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features python -- -D warnings
 
       - uses: PyO3/maturin-action@v1
         with:
