@@ -61,7 +61,6 @@ jobs:
           target: ${{ matrix.platform.target }}
           args: --release --out dist
           manylinux: ${{ matrix.platform.manylinux }}
-          sccache: "true"
 
       - name: Test abi3 wheel on Python 3.12
         if: ${{ !matrix.platform.skip_test }}
@@ -105,6 +104,33 @@ jobs:
         with:
           name: wheels-sdist
           path: dist/*.tar.gz
+
+  github-release:
+    name: Create GitHub Release
+    needs: [rust-check, build-wheels, sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist
+      - name: Extract tag release notes
+        run: |
+          git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" > release_notes.md
+          cat release_notes.md
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: turboxlsx ${{ github.ref_name }}
+          body_path: release_notes.md
+          files: dist/*
 
   publish:
     name: Publish to PyPI
