@@ -29,7 +29,7 @@ open = _open
 
 def read(
     source: str | os.PathLike[str] | bytes | bytearray | memoryview,
-    sheet: int | str = 0,
+    sheet: int | str | None = 0,
     *,
     header: bool = True,
     start_row: int = 0,
@@ -38,14 +38,24 @@ def read(
     skip_empty: bool = False,
     as_columns: bool = False,
     dates: bool = True,
-) -> list[list[Any]] | dict[str, list[Any]]:
-    """Read a worksheet from an .xlsx file path or in-memory bytes.
+) -> list[list[Any]] | dict[str, Any]:
+    """Read a worksheet (or all sheets in parallel when ``sheet=None``) from an .xlsx file or bytes.
 
+    - ``sheet=None``: reads all sheets in parallel and returns ``dict[sheet_name, ...]``.
     - ``as_columns=False`` (default): returns ``list[list[Any]]``.
     - ``as_columns=True``: returns ``dict[str, list[Any]]`` (uses first row as keys when ``header=True``).
     """
-    cols_arg = list(columns) if columns is not None else None
     with _open(source) as wb:
+        if sheet is None:
+            return wb.read_all(
+                header=header,
+                as_columns=as_columns,
+                start_row=start_row,
+                end_row=end_row,
+                skip_empty=skip_empty,
+                dates=dates,
+            )
+        cols_arg = list(columns) if columns is not None else None
         ws = wb[sheet]
         if as_columns:
             return ws.read_columns(

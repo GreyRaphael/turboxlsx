@@ -10,6 +10,7 @@ use crate::reader::sheet::{ParsedCell, ParsedRow, ReadOptions, SheetScanner};
 use crate::reader::sst::{parse_shared_strings, SharedStrings};
 use crate::zip_io::{IndexedZip, ZipSource};
 use memchr::memchr;
+use rayon::prelude::*;
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -228,6 +229,43 @@ impl WorkbookReader {
             }
         }
         Ok((rows, max_col))
+    }
+
+    /// Decompress and parse multiple sheets in parallel across CPU cores via `rayon`.
+    pub fn read_sheets_parallel(
+        &self,
+        sheet_indices: &[usize],
+        opts: &ReadOptions,
+    ) -> Result<Vec<(String, Vec<ParsedRow>, usize)>> {
+        if opts.dates {
+            let _ = self.date_xfs();
+        }
+        let results = if sheet_indices.len() > 1 {
+            sheet_indices
+                .par_iter()
+                .map(|&idx| {
+                    let name = self.sheet_name(idx)?.to_owned();
+                    let (rows, width) = self.read_all_rows(idx, opts.clone())?;
+                    Ok((name, rows, width))
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            sheet_indices
+                .iter()
+                .map(|&idx| {
+                    let name = self.sheet_name(idx)?.to_owned();
+                    let (rows, width) = self.read_all_rows(idx, opts.clone())?;
+                    Ok((name, rows, width))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        if results.iter().any(|(_, rows, _)| {
+            rows.iter()
+                .any(|r| r.cells.iter().any(|c| matches!(c, ParsedCell::Sst(_))))
+        }) {
+            let _ = self.sst();
+        }
+        Ok(results)
     }
 }
 

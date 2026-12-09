@@ -101,6 +101,61 @@ fn rows_to_py_list<'py>(
     PyList::new(py, py_rows)
 }
 
+fn rows_to_py_columns_dict<'py>(
+    py: Python<'py>,
+    rows: &[ParsedRow],
+    width: usize,
+    header: bool,
+    sst: &SharedStrings,
+    sst_cache_lock: &SstPyCache,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    if rows.is_empty() || width == 0 {
+        return Ok(dict);
+    }
+
+    let mut cache = sst_cache_lock
+        .lock()
+        .map_err(|_| TurboError::value("SST cache lock poisoned"))?;
+
+    let (col_names, data_rows): (Vec<String>, &[ParsedRow]) = if header {
+        let mut names = Vec::with_capacity(width);
+        for (c, cell) in rows[0].cells.iter().enumerate() {
+            let raw = match cell {
+                ParsedCell::Str(s) if !s.is_empty() => s.clone(),
+                ParsedCell::Sst(si) => match sst.get(*si as usize) {
+                    Some(s) if !s.is_empty() => s.to_owned(),
+                    _ => format!("col_{c}"),
+                },
+                ParsedCell::Int(v) => v.to_string(),
+                ParsedCell::Float(v) => v.to_string(),
+                ParsedCell::Bool(b) => b.to_string(),
+                ParsedCell::Date(dt) => {
+                    let mut s = String::with_capacity(26);
+                    dt.format_iso(&mut s);
+                    s
+                }
+                _ => format!("col_{c}"),
+            };
+            names.push(raw);
+        }
+        (names, &rows[1..])
+    } else {
+        ((0..width).map(|c| format!("col_{c}")).collect(), rows)
+    };
+
+    let mut col_objs: Vec<Py<PyAny>> = Vec::with_capacity(data_rows.len());
+    for (c, col_name) in col_names.iter().enumerate() {
+        col_objs.clear();
+        for row in data_rows {
+            let cell = row.cells.get(c).unwrap_or(&ParsedCell::Empty);
+            col_objs.push(cell_to_py(py, cell, sst, &mut cache)?);
+        }
+        dict.set_item(col_name, PyList::new(py, col_objs.drain(..))?)?;
+    }
+    Ok(dict)
+}
+
 fn open_reader_from_py(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<WorkbookReader> {
     if let Ok(b) = source.cast::<PyBytes>() {
         let owned = b.as_bytes().to_vec();
@@ -266,6 +321,54 @@ impl PyReader {
         })
     }
 
+    /// Read all (or selected) sheets in parallel across CPU cores via `rayon`.
+    #[pyo3(signature = (*, sheets=None, header=true, as_columns=false, start_row=0, end_row=None, skip_empty=false, dates=true))]
+    #[allow(clippy::too_many_arguments)]
+    fn read_all<'py>(
+        &self,
+        py: Python<'py>,
+        sheets: Option<&Bound<'_, PyAny>>,
+        header: bool,
+        as_columns: bool,
+        start_row: usize,
+        end_row: Option<usize>,
+        skip_empty: bool,
+        dates: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let wb = get_open_wb(&self.wb)?;
+        let indices: Vec<usize> = match sheets {
+            Some(sel) => {
+                let mut out = Vec::new();
+                for item in sel.try_iter()? {
+                    out.push(resolve_sheet_key(&wb, &item?)?);
+                }
+                out
+            }
+            None => (0..wb.sheet_count()).collect(),
+        };
+        let opts = ReadOptions {
+            start_row,
+            end_row,
+            columns: None,
+            skip_empty,
+            dates,
+        };
+        let wb_bg = Arc::clone(&wb);
+        let parsed = py.detach(move || wb_bg.read_sheets_parallel(&indices, &opts))?;
+        let sst = wb.sst();
+        let out = PyDict::new(py);
+        for (name, rows, width) in parsed {
+            if as_columns {
+                let col_dict = rows_to_py_columns_dict(py, &rows, width, header, sst, &self.sst_cache)?;
+                out.set_item(name, col_dict)?;
+            } else {
+                let py_rows = rows_to_py_list(py, &rows, sst, &self.sst_cache)?;
+                out.set_item(name, py_rows)?;
+            }
+        }
+        Ok(out)
+    }
+
     /// Release the underlying workbook archive and mmap file handle immediately.
     /// Important on Windows where live memory-mapped files cannot be deleted or overwritten.
     fn close(&self) -> PyResult<()> {
@@ -424,53 +527,7 @@ impl PySheetReader {
             Ok::<_, TurboError>(res)
         })?;
 
-        let dict = PyDict::new(py);
-        if rows.is_empty() || width == 0 {
-            return Ok(dict);
-        }
-
-        let sst = wb.sst();
-        let mut cache = self
-            .sst_cache
-            .lock()
-            .map_err(|_| TurboError::value("SST cache lock poisoned"))?;
-
-        let (col_names, data_rows): (Vec<String>, &[ParsedRow]) = if header {
-            let mut names = Vec::with_capacity(width);
-            for (c, cell) in rows[0].cells.iter().enumerate() {
-                let raw = match cell {
-                    ParsedCell::Str(s) if !s.is_empty() => s.clone(),
-                    ParsedCell::Sst(si) => match sst.get(*si as usize) {
-                        Some(s) if !s.is_empty() => s.to_owned(),
-                        _ => format!("col_{c}"),
-                    },
-                    ParsedCell::Int(v) => v.to_string(),
-                    ParsedCell::Float(v) => v.to_string(),
-                    ParsedCell::Bool(b) => b.to_string(),
-                    ParsedCell::Date(dt) => {
-                        let mut s = String::with_capacity(26);
-                        dt.format_iso(&mut s);
-                        s
-                    }
-                    _ => format!("col_{c}"),
-                };
-                names.push(raw);
-            }
-            (names, &rows[1..])
-        } else {
-            ((0..width).map(|c| format!("col_{c}")).collect(), &rows[..])
-        };
-
-        let mut col_objs: Vec<Py<PyAny>> = Vec::with_capacity(data_rows.len());
-        for (c, col_name) in col_names.iter().enumerate() {
-            col_objs.clear();
-            for row in data_rows {
-                let cell = row.cells.get(c).unwrap_or(&ParsedCell::Empty);
-                col_objs.push(cell_to_py(py, cell, sst, &mut cache)?);
-            }
-            dict.set_item(col_name, PyList::new(py, col_objs.drain(..))?)?;
-        }
-        Ok(dict)
+        rows_to_py_columns_dict(py, &rows, width, header, wb.sst(), &self.sst_cache)
     }
 
     #[pyo3(signature = (*, batch_size=4096, start_row=0, end_row=None, columns=None, skip_empty=false, dates=true))]

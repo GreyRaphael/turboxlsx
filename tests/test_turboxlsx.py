@@ -310,3 +310,28 @@ def test_write_sheet_options_and_native_dates(tmp_path: Path):
         hrows = r["HiddenLog"].read_rows(dates=True)
         assert hrows[1] == [d1, "ok"]
         assert hrows[2] == [dt1, "done"]
+
+
+def test_parallel_read_all_sheets():
+    raw = tx.write(
+        None,
+        {
+            "S1": {"a": [1, 2, 3], "b": ["x", "y", "z"]},
+            "S2": {"k": [10, 20], "v": [1.5, 2.5]},
+            "S3": {"flag": [True, False]},
+        },
+        shared_strings=True,
+    )
+    assert isinstance(raw, bytes)
+
+    all_rows = tx.read(raw, sheet=None)
+    assert set(all_rows.keys()) == {"S1", "S2", "S3"}
+    assert all_rows["S1"] == [["a", "b"], [1, "x"], [2, "y"], [3, "z"]]
+    assert all_rows["S2"] == [["k", "v"], [10, 1.5], [20, 2.5]]
+    assert all_rows["S3"] == [["flag"], [True], [False]]
+
+    with tx.open(raw) as wb:
+        sel = wb.read_all(sheets=["S3", 0], as_columns=True)
+        assert list(sel.keys()) == ["S3", "S1"]
+        assert sel["S3"] == {"flag": [True, False]}
+        assert sel["S1"] == {"a": [1, 2, 3], "b": ["x", "y", "z"]}

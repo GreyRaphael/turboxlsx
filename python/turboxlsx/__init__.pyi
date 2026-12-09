@@ -62,6 +62,17 @@ class Reader:
     def __len__(self) -> int: ...
     def __getitem__(self, key: int | str) -> SheetReader: ...
     def sheet(self, key: int | str) -> SheetReader: ...
+    def read_all(
+        self,
+        *,
+        sheets: Sequence[int | str] | None = None,
+        header: bool = True,
+        as_columns: bool = False,
+        start_row: int = 0,
+        end_row: int | None = None,
+        skip_empty: bool = False,
+        dates: bool = True,
+    ) -> dict[str, Any]: ...
     def close(self) -> None: ...
     def __enter__(self) -> Reader: ...
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool: ...
@@ -104,6 +115,20 @@ def open(source: Source) -> Reader: ...
 @overload
 def read(
     source: Source,
+    sheet: None,
+    *,
+    header: bool = True,
+    start_row: int = 0,
+    end_row: int | None = None,
+    columns: ColSpec | None = None,
+    skip_empty: bool = False,
+    as_columns: bool = False,
+    dates: bool = True,
+) -> dict[str, Any]: ...
+
+@overload
+def read(
+    source: Source,
     sheet: int | str = 0,
     *,
     header: bool = True,
@@ -114,6 +139,20 @@ def read(
     as_columns: Literal[False] = False,
     dates: bool = True,
 ) -> list[list[Any]]: ...
+
+@overload
+def read(
+    source: Source,
+    sheet: None,
+    *,
+    header: bool = True,
+    start_row: int = 0,
+    end_row: int | None = None,
+    columns: ColSpec | None = None,
+    skip_empty: bool = False,
+    as_columns: bool = False,
+    dates: bool = True,
+) -> dict[str, Any]: ...
 
 @overload
 def read(
