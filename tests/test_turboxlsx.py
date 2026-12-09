@@ -1,0 +1,200 @@
+from array import array
+import datetime as dt
+import math
+from pathlib import Path
+import zipfile
+
+import openpyxl
+import pytest
+import xlsxwriter
+
+import turboxlsx as tx
+
+
+def test_write_and_read_columnar_roundtrip(tmp_path: Path):
+    out = tmp_path / "col.xlsx"
+    with tx.Writer(out, compression_level=1) as wb:
+        ws = wb.add_sheet("Data", headers=["i", "f", "b", "s", "d", "mixed"])
+        ws.add_column([1, 2, None, 10**15])
+        ws.add_column([1.5, float("nan"), float("inf"), -2.25])
+        ws.add_column([True, False, None, True])
+        ws.add_column(["hello", "a < b & c > d", " padded \n", None])
+        ws.add_column([
+            dt.date(2026, 12, 10),
+            dt.datetime(2026, 1, 5, 9, 8, 7),
+            dt.datetime(2026, 1, 5, 9, 8, 7, 123456),
+            None,
+        ])
+        ws.add_column([1, "two", 3.5, False])
+
+    # Verify with openpyxl (strict third-party reader)
+    owb = openpyxl.load_workbook(out)
+    assert owb.sheetnames == ["Data"]
+    ows = owb["Data"]
+    op_rows = [list(r) for r in ows.iter_rows(values_only=True)]
+    assert op_rows[0] == ["i", "f", "b", "s", "d", "mixed"]
+    assert op_rows[1] == [1, 1.5, True, "hello", "2026-12-10", 1]
+    assert op_rows[2] == [2, None, False, "a < b & c > d", "2026-01-05T09:08:07", "two"]
+    assert op_rows[3] == [None, None, None, " padded \n", "2026-01-05T09:08:07.123456", 3.5]
+    assert op_rows[4] == [10**15, -2.25, True, None, None, False]
+
+    # Verify with turboxlsx reader
+    tx_rows = tx.read(out)
+    assert tx_rows == op_rows
+
+    # Columnar read
+    cols = tx.read(out, as_columns=True, header=True)
+    assert cols["i"] == [1, 2, None, 10**15]
+    assert cols["b"] == [True, False, None, True]
+    assert cols["d"][0] == "2026-12-10"
+
+
+def test_streaming_rows_and_multi_sheet_parallel(tmp_path: Path):
+    out = tmp_path / "multi.xlsx"
+    with tx.Writer(out, compression_level=1) as wb:
+        ws1 = wb.add_sheet("Streamed", headers=["k", "v"])
+        ws1.write_rows([[1, "a"], [2, "b"]])
+        ws1.write_rows([[3, dt.date(2026, 5, 1)], [None, float("nan")]])
+
+        ws2 = wb.add_sheet("ColBuf")
+        ws2.write_columns({
+            "arr_f": array("d", [1.0, 2.5, 3.75]),
+            "arr_i": array("q", [10, 20, 30]),
+        })
+
+    with tx.open(out) as wb:
+        assert wb.sheet_names == ["Streamed", "ColBuf"]
+        assert len(wb) == 2
+        assert wb["Streamed"].read_rows() == [
+            ["k", "v"],
+            [1, "a"],
+            [2, "b"],
+            [3, "2026-05-01"],
+            [None, None],
+        ]
+        assert wb[-1].read_columns(header=True) == {
+            "arr_f": [1, 2.5, 3.75],
+            "arr_i": [10, 20, 30],
+        }
+
+
+def test_numpy_buffer_zero_copy_if_available():
+    np = pytest.importorskip("numpy")
+    raw = tx.write(
+        None,
+        {
+            "f64": np.array([1.25, 2.5, np.nan], dtype=np.float64),
+            "i64": np.array([100, -200, 300], dtype=np.int64),
+            "i32": np.array([1, 2, 3], dtype=np.int32),
+            "flag": np.array([True, False, True], dtype=np.bool_),
+        },
+    )
+    assert isinstance(raw, bytes)
+    cols = tx.read(raw, as_columns=True, header=True)
+    assert cols == {
+        "f64": [1.25, 2.5, None],
+        "i64": [100, -200, 300],
+        "i32": [1, 2, 3],
+        "flag": [True, False, True],
+    }
+
+
+def test_shared_strings_and_memory_bytes_io():
+    raw = tx.write(
+        None,
+        {"city": ["Shanghai", "Beijing", "Shanghai", "Shanghai", None]},
+        shared_strings=True,
+    )
+    assert isinstance(raw, bytes)
+    # Confirm xl/sharedStrings.xml exists inside zip
+    import io
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        assert "xl/sharedStrings.xml" in zf.namelist()
+
+    assert tx.read(raw, as_columns=True) == {
+        "city": ["Shanghai", "Beijing", "Shanghai", "Shanghai", None]
+    }
+    assert tx.read(memoryview(raw), as_columns=True)["city"][0] == "Shanghai"
+
+
+def test_read_partial_rows_projection_and_iter_batches():
+    rows_in = [[i, f"row-{i}", i * 0.5, i % 2 == 0] for i in range(500)]
+    raw = tx.write(None, rows_in)
+
+    part = tx.read(raw, start_row=100, end_row=110, columns=[0, 3])
+    assert len(part) == 10
+    assert part[0] == [100, True]
+    assert part[-1] == [109, False]
+
+    with tx.open(raw) as wb:
+        ws = wb[0]
+        batches = list(ws.iter_rows(batch_size=120, start_row=10, end_row=260, columns=[0, 1]))
+        assert [len(b) for b in batches] == [120, 120, 10]
+        assert batches[0][0] == [10, "row-10"]
+        assert batches[-1][-1] == [259, "row-259"]
+
+
+def test_read_external_xlsxwriter_dates_formulas_errors_richtext(tmp_path: Path):
+    path = tmp_path / "external.xlsx"
+    wb = xlsxwriter.Workbook(str(path))
+    ws = wb.add_worksheet("Ext")
+    date_fmt = wb.add_format({"num_format": "yyyy-mm-dd"})
+    dt_fmt = wb.add_format({"num_format": "yyyy-mm-dd hh:mm:ss"})
+    bold = wb.add_format({"bold": True})
+
+    ws.write_datetime(0, 0, dt.date(2026, 12, 10), date_fmt)
+    ws.write_datetime(0, 1, dt.datetime(2026, 12, 10, 14, 30, 0), dt_fmt)
+    ws.write_formula(0, 2, "=1+2", None, 3)
+    ws.write_formula(0, 3, '=CONCAT("a","b")', None, "ab")
+    ws.write_rich_string(0, 4, "hello ", bold, "world")
+    ws.write_formula(0, 5, "=1/0", None, "#DIV/0!")
+    wb.close()
+
+    rows_dates = tx.read(path, dates=True)
+    assert rows_dates[0][0] == dt.date(2026, 12, 10)
+    assert rows_dates[0][1] == dt.datetime(2026, 12, 10, 14, 30, 0)
+    assert rows_dates[0][2] == 3
+    assert rows_dates[0][3] == "ab"
+    assert rows_dates[0][4] == "hello world"
+    assert rows_dates[0][5] == "#DIV/0!"
+
+    rows_raw = tx.read(path, dates=False)
+    assert rows_raw[0][0] == 46366
+    assert math.isclose(rows_raw[0][1], 46366.604166666664, rel_tol=1e-9)
+
+
+def test_error_handling_and_mode_exclusivity(tmp_path: Path):
+    # Mix streaming and columnar in same sheet -> ValueError
+    wb = tx.Writer()
+    ws = wb.add_sheet("S1")
+    ws.add_column([1, 2, 3])
+    with pytest.raises(ValueError):
+        ws.write_rows([[4, 5]])
+
+    # nan_policy="error"
+    with pytest.raises(ValueError):
+        tx.write(None, [[float("nan")]], nan_policy="error")
+
+    # Invalid sheet name & duplicate sheet name
+    wb2 = tx.Writer()
+    with pytest.raises(ValueError):
+        wb2.add_sheet("bad/name")
+    wb2.add_sheet("Dup")
+    with pytest.raises(ValueError):
+        wb2.add_sheet("dup")
+
+    # Empty workbook save -> ValueError
+    with pytest.raises(ValueError):
+        tx.Writer().to_bytes()
+
+    # Non-existent path -> OSError
+    with pytest.raises(OSError):
+        tx.open(tmp_path / "does_not_exist.xlsx")
+
+    # Out of bounds sheet selector
+    raw = tx.write(None, [[1]])
+    with tx.open(raw) as r:
+        with pytest.raises(IndexError):
+            _ = r[5]
+        with pytest.raises(ValueError):
+            _ = r["Missing"]

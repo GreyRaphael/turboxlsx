@@ -1,49 +1,59 @@
 # turboxlsx
 
-[![pypi](https://img.shields.io/pypi/v/turboxlsx.svg)](https://pypi.org/project/turboxlsx/)  [![support-version](https://img.shields.io/pypi/pyversions/turboxlsx)](https://img.shields.io/pypi/pyversions/turboxlsx) [![commit](https://img.shields.io/github/last-commit/GreyRaphael/turboxlsx)](https://github.com/GreyRaphael/turboxlsx/commits/master)
+High-performance Python 3.12+ library for reading and writing `.xlsx` files, powered by Rust (`pyo3` abi3-py312, `rawzip`, `flate2/zlib-rs`, `rayon`, SIMD XML scanning).
 
-high performance python library to write xlsx file by rust pyo3
+## Highlights
+
+- **Ultra-fast Write**: Columnar SoA storage, zero-copy `PyBuffer` support (`numpy.ndarray`, `array.array`, `memoryview`), zero-allocation XML generation (`itoa` + `zmij`), streaming `O(1)` RAM row writer, and multi-sheet `rayon` parallel compression via `zlib-rs`.
+- **Ultra-fast Read**: Lazy metadata open (`<1 ms`), on-demand sheet loading, streaming early-exit row slicing (`start_row`/`end_row`), column projection, shared-string `PyUnicode` interning cache, and `dates=True/False` toggle.
+- **Simple Pythonic API**: One-liner `read()`/`write()` plus context-managed `open()`/`Writer()` for streaming & multi-sheet workbooks.
 
 ## Usage
 
-```py
-from turboxlsx import BookWriter
+### One-liners
 
-book = BookWriter()
+```python
+import turboxlsx as tx
 
-# first sheet with headers, 2 columns
-book.add_sheet("my1", ["col1", "col2"])
-book.add_column_str(0, ["hello", "world"])
-book.add_column_str(0, ["hello", "world", "grey"])
+# Write rows or columnar dict (supports list, numpy.ndarray, array.array)
+tx.write("out.xlsx", [[1, "alice", 99.5], [2, "bob", 120.0]], headers=["id", "name", "score"])
+tx.write("cols.xlsx", {"id": [1, 2, 3], "val": [1.5, 2.5, 3.5]})
 
-# second sheet with headers, 2 columnds
-book.add_sheet("test", [])
-book.add_column_number(1, [i for i in range(10)])
-book.add_column_number(1, [i * 10 for i in range(20)])
+# Read rows or columns
+rows = tx.read("out.xlsx")
+cols = tx.read("out.xlsx", as_columns=True, header=True)
+part = tx.read("out.xlsx", start_row=1, end_row=100, columns=[0, 2], dates=True)
+```
 
-# save workbook
-book.save(name="test.xlsx")
+### Multi-sheet, Streaming & In-Memory
+
+```python
+import turboxlsx as tx
+
+# Write multiple sheets (each sheet picks streaming row mode OR columnar mode)
+with tx.Writer("report.xlsx", compression_level=1) as wb:
+    ws1 = wb.add_sheet("Metrics", headers=["id", "value"])
+    ws1.write_columns([[1, 2, 3], [10.5, 20.5, 30.5]])
+
+    ws2 = wb.add_sheet("Logs", headers=["ts", "msg"])
+    ws2.write_rows([[1, "started"], [2, "done"]])
+
+# In-memory bytes
+raw_bytes = tx.write(None, [[1, "a"], [2, "b"]])
+
+# Streaming read with constant memory
+with tx.open("report.xlsx") as wb:
+    print(wb.sheet_names)
+    for batch in wb["Logs"].iter_rows(batch_size=4096):
+        ...
 ```
 
 ## Development
 
 ```bash
-# activate python environment
-source ~/envs/jupy12/bin/activate
-# install maturin
-pip install --upgrade maturin
-
-maturin init
-# choose pyo3
-
-# change Cargo.toml features to 
-# features = ["abi3-py38"]
-
-maturin develop
-
-# begin release *whl
-maturin build --release
-
-# begin publish to pypi
-maturin publish
+python3 -m venv .venv
+source .venv/bin/activate
+pip install maturin pytest openpyxl xlsxwriter numpy
+maturin develop --release
+pytest
 ```

@@ -29,12 +29,12 @@ pub fn serial_to_datetime(serial: f64, is_1904: bool) -> Option<ExcelDateTime> {
     let mut days = serial.floor() as i64;
     let frac = serial - (days as f64);
 
-    // Round to nearest microsecond to avoid floating-point artifacts like 23:59:59.999999
-    let total_us = (frac * 86_400_000_000.0).round() as u64;
-    let (extra_days, rem_us) = if total_us >= 86_400_000_000 {
-        (1, total_us - 86_400_000_000)
+    // Excel f64 serials have ~1 ms precision; round to nearest millisecond to avoid 59.999999s artifacts.
+    let total_ms = (frac * 86_400_000.0).round() as u64;
+    let (extra_days, rem_ms) = if total_ms >= 86_400_000 {
+        (1, total_ms - 86_400_000)
     } else {
-        (0, total_us)
+        (0, total_ms)
     };
     days += extra_days;
 
@@ -58,11 +58,11 @@ pub fn serial_to_datetime(serial: f64, is_1904: bool) -> Option<ExcelDateTime> {
         return None;
     }
 
-    if rem_us == 0 {
+    if rem_ms == 0 {
         Some(ExcelDateTime::Date { year, month, day })
     } else {
-        let total_secs = rem_us / 1_000_000;
-        let microsecond = (rem_us % 1_000_000) as u32;
+        let total_secs = rem_ms / 1_000;
+        let microsecond = ((rem_ms % 1_000) * 1_000) as u32;
         let hour = (total_secs / 3600) as u8;
         let minute = ((total_secs % 3600) / 60) as u8;
         let second = (total_secs % 60) as u8;

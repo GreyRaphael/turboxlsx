@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+import os
+from typing import Any
+
+from ._turboxlsx import (
+    Reader,
+    RowBatchIterator,
+    SheetReader,
+    SheetWriter,
+    Writer,
+    open as _open,
+)
+
+__all__ = [
+    "Reader",
+    "RowBatchIterator",
+    "SheetReader",
+    "SheetWriter",
+    "Writer",
+    "open",
+    "read",
+    "write",
+]
+
+open = _open
+
+
+def read(
+    source: str | os.PathLike[str] | bytes | bytearray | memoryview,
+    sheet: int | str = 0,
+    *,
+    header: bool = True,
+    start_row: int = 0,
+    end_row: int | None = None,
+    columns: Sequence[int] | None = None,
+    skip_empty: bool = False,
+    as_columns: bool = False,
+    dates: bool = True,
+) -> list[list[Any]] | dict[str, list[Any]]:
+    """Read a worksheet from an .xlsx file path or in-memory bytes.
+
+    - ``as_columns=False`` (default): returns ``list[list[Any]]``.
+    - ``as_columns=True``: returns ``dict[str, list[Any]]`` (uses first row as keys when ``header=True``).
+    """
+    cols_arg = list(columns) if columns is not None else None
+    with _open(source) as wb:
+        ws = wb[sheet]
+        if as_columns:
+            return ws.read_columns(
+                header=header,
+                start_row=start_row,
+                end_row=end_row,
+                columns=cols_arg,
+                skip_empty=skip_empty,
+                dates=dates,
+            )
+        return ws.read_rows(
+            start_row=start_row,
+            end_row=end_row,
+            columns=cols_arg,
+            skip_empty=skip_empty,
+            dates=dates,
+        )
+
+
+def _is_multi_sheet_mapping(data: Mapping[str, Any]) -> bool:
+    if not data:
+        return False
+    first_val = next(iter(data.values()))
+    if isinstance(first_val, Mapping):
+        return True
+    if isinstance(first_val, (list, tuple)) and first_val and isinstance(first_val[0], (list, tuple)):
+        return True
+    return False
+
+
+def _populate_sheet(
+    wb: Writer,
+    sheet_name: str,
+    data: Mapping[str, Any] | Iterable[Iterable[Any]],
+    headers: Sequence[str] | None,
+) -> None:
+    if isinstance(data, Mapping):
+        ws = wb.add_sheet(sheet_name)
+        ws.write_columns(data)
+    else:
+        hdrs = list(headers) if headers is not None else None
+        ws = wb.add_sheet(sheet_name, headers=hdrs)
+        ws.write_rows(data)
+
+
+def write(
+    target: str | os.PathLike[str] | None,
+    data: Mapping[str, Any] | Iterable[Iterable[Any]],
+    *,
+    sheet: str = "Sheet1",
+    headers: Sequence[str] | None = None,
+    compression_level: int = 1,
+    shared_strings: bool = False,
+    nan_policy: str = "empty",
+) -> bytes | None:
+    """Write rows, column dict, or multi-sheet dict to an .xlsx file (or bytes if ``target=None``)."""
+    wb = Writer(
+        compression_level=compression_level,
+        shared_strings=shared_strings,
+        nan_policy=nan_policy,
+    )
+    if isinstance(data, Mapping) and _is_multi_sheet_mapping(data):
+        for sheet_name, sheet_data in data.items():
+            _populate_sheet(wb, str(sheet_name), sheet_data, None)
+    else:
+        _populate_sheet(wb, sheet, data, headers)
+
+    if target is None:
+        return wb.to_bytes()
+    wb.save(target)
+    return None
