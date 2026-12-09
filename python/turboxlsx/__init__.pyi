@@ -71,6 +71,8 @@ class SheetWriter:
     def write_columns(self, columns: Mapping[str, Any] | Iterable[Any]) -> None: ...
     def write_rows(self, rows: Iterable[Iterable[Any]]) -> None: ...
 
+ColWidths = Sequence[float | None] | Mapping[int, float]
+
 class Writer:
     def __init__(
         self,
@@ -78,12 +80,19 @@ class Writer:
         *,
         compression_level: int = 1,
         shared_strings: bool = False,
+        native_dates: bool = False,
         nan_policy: NanPolicy = "empty",
     ) -> None: ...
     def add_sheet(
         self,
         name: str,
         headers: Sequence[str] | None = None,
+        *,
+        freeze_panes: tuple[int, int] | None = None,
+        auto_filter: bool = False,
+        col_widths: ColWidths | None = None,
+        hidden: bool = False,
+        tab_color: str | None = None,
     ) -> SheetWriter: ...
     def save(self, path: PathLike | None = None) -> None: ...
     def to_bytes(self) -> bytes: ...
@@ -129,7 +138,11 @@ def write(
     headers: Sequence[str] | None = None,
     compression_level: int = 1,
     shared_strings: bool = False,
+    native_dates: bool = False,
     nan_policy: NanPolicy = "empty",
+    freeze_panes: tuple[int, int] | None = None,
+    auto_filter: bool = False,
+    col_widths: ColWidths | None = None,
 ) -> None: ...
 
 @overload
@@ -141,5 +154,9 @@ def write(
     headers: Sequence[str] | None = None,
     compression_level: int = 1,
     shared_strings: bool = False,
+    native_dates: bool = False,
     nan_policy: NanPolicy = "empty",
+    freeze_panes: tuple[int, int] | None = None,
+    auto_filter: bool = False,
+    col_widths: ColWidths | None = None,
 ) -> bytes: ...

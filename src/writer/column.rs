@@ -59,6 +59,8 @@ pub enum CellValue {
     Float(f64),
     Bool(bool),
     Str(String),
+    Date(i64),
+    DateTime(f64),
 }
 
 /// Strongly typed columnar storage (enum-of-arrays).
@@ -70,6 +72,8 @@ pub enum ColumnData {
     OptInts(Vec<Option<i64>>),
     OptFloats(Vec<Option<f64>>),
     OptBools(Vec<Option<bool>>),
+    Dates(Vec<Option<i64>>),
+    DateTimes(Vec<Option<f64>>),
     Mixed(Vec<CellValue>),
 }
 
@@ -84,6 +88,8 @@ impl ColumnData {
             Self::OptInts(v) => v.len(),
             Self::OptFloats(v) => v.len(),
             Self::OptBools(v) => v.len(),
+            Self::Dates(v) => v.len(),
+            Self::DateTimes(v) => v.len(),
             Self::Mixed(v) => v.len(),
         }
     }

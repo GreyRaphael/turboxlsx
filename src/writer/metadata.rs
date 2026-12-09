@@ -27,21 +27,25 @@ pub fn build_root_rels() -> &'static [u8] {
 }
 
 pub fn build_styles() -> &'static [u8] {
-    br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#
+    // s="0": General, s="1": yyyy-mm-dd (date), s="2": yyyy-mm-dd hh:mm:ss (datetime)
+    br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="2"><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/><numFmt numFmtId="165" formatCode="yyyy-mm-dd hh:mm:ss"/></numFmts><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#
 }
 
-pub fn build_workbook(sheet_names: &[&str]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256 + sheet_names.len() * 64);
+pub fn build_workbook(sheets: &[(&str, bool)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256 + sheets.len() * 64);
     out.extend_from_slice(
         br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>"#,
     );
     let mut int_buf = itoa::Buffer::new();
-    for (idx, name) in sheet_names.iter().enumerate() {
+    for (idx, &(name, hidden)) in sheets.iter().enumerate() {
         let id = int_buf.format(idx + 1);
         out.extend_from_slice(br#"<sheet name=""#);
         write_xml_attr_escaped(&mut out, name);
         out.extend_from_slice(br#"" sheetId=""#);
         out.extend_from_slice(id.as_bytes());
+        if hidden {
+            out.extend_from_slice(br#"" state="hidden"#);
+        }
         out.extend_from_slice(br#"" r:id="rId"#);
         out.extend_from_slice(id.as_bytes());
         out.extend_from_slice(br#""/>"#);

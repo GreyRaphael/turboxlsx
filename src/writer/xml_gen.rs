@@ -46,16 +46,154 @@ impl SstBuilder {
     }
 }
 
-#[inline]
-pub fn write_sheet_header(buf: &mut Vec<u8>) {
-    buf.extend_from_slice(
-        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
-    );
+#[derive(Debug, Clone, Default)]
+pub struct SheetOptions {
+    pub freeze_panes: Option<(usize, usize)>,
+    pub auto_filter: bool,
+    pub col_widths: Vec<(usize, f64)>, // 0-based col -> width
+    pub hidden: bool,
+    pub tab_color: Option<String>, // normalized 8-hex ARGB e.g. "FFFF0000"
+}
+
+/// Normalize `"#RRGGBB"` / `"RRGGBB"` / `"AARRGGBB"` into uppercase 8-hex ARGB.
+pub fn normalize_tab_color(raw: &str) -> Result<String> {
+    let hex = raw.trim().trim_start_matches('#');
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(TurboError::value(format!("Invalid hex tab_color: '{raw}'")));
+    }
+    match hex.len() {
+        6 => Ok(format!("FF{}", hex.to_ascii_uppercase())),
+        8 => Ok(hex.to_ascii_uppercase()),
+        _ => Err(TurboError::value(format!(
+            "tab_color must be 6-digit RGB or 8-digit ARGB hex, got '{raw}'"
+        ))),
+    }
 }
 
 #[inline]
-pub fn write_sheet_footer(buf: &mut Vec<u8>) {
-    buf.extend_from_slice(b"</sheetData></worksheet>");
+pub fn write_sheet_header(
+    buf: &mut Vec<u8>,
+    opts: &SheetOptions,
+    dimension: Option<(usize, usize)>, // (total_rows, total_cols)
+) {
+    buf.extend_from_slice(
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+    );
+    let mut int_buf = itoa::Buffer::new();
+    let mut flt_buf = zmij::Buffer::new();
+
+    if let Some(ref argb) = opts.tab_color {
+        buf.extend_from_slice(br#"<sheetPr><tabColor rgb=""#);
+        buf.extend_from_slice(argb.as_bytes());
+        buf.extend_from_slice(br#""/></sheetPr>"#);
+    }
+
+    if let Some((rows, cols)) = dimension {
+        if rows > 0 && cols > 0 {
+            let (col_b, start) = col_to_letters_buf(cols - 1);
+            buf.extend_from_slice(br#"<dimension ref="A1:"#);
+            buf.extend_from_slice(&col_b[start..]);
+            buf.extend_from_slice(int_buf.format(rows).as_bytes());
+            buf.extend_from_slice(br#""/>"#);
+        }
+    }
+
+    if let Some((freeze_rows, freeze_cols)) = opts.freeze_panes {
+        if freeze_rows > 0 || freeze_cols > 0 {
+            let (col_b, start) = col_to_letters_buf(freeze_cols);
+            let active_pane = match (freeze_rows > 0, freeze_cols > 0) {
+                (true, true) => &b"bottomRight"[..],
+                (true, false) => &b"bottomLeft"[..],
+                (false, true) => &b"topRight"[..],
+                (false, false) => unreachable!(),
+            };
+            buf.extend_from_slice(
+                br#"<sheetViews><sheetView workbookViewId="0"><pane"#,
+            );
+            if freeze_cols > 0 {
+                buf.extend_from_slice(br#" xSplit=""#);
+                buf.extend_from_slice(int_buf.format(freeze_cols).as_bytes());
+                buf.push(b'"');
+            }
+            if freeze_rows > 0 {
+                buf.extend_from_slice(br#" ySplit=""#);
+                buf.extend_from_slice(int_buf.format(freeze_rows).as_bytes());
+                buf.push(b'"');
+            }
+            buf.extend_from_slice(br#" topLeftCell=""#);
+            buf.extend_from_slice(&col_b[start..]);
+            buf.extend_from_slice(int_buf.format(freeze_rows + 1).as_bytes());
+            buf.extend_from_slice(br#"" activePane=""#);
+            buf.extend_from_slice(active_pane);
+            buf.extend_from_slice(br#"" state="frozen"/></sheetView></sheetViews>"#);
+        }
+    }
+
+    if !opts.col_widths.is_empty() {
+        buf.extend_from_slice(b"<cols>");
+        for &(col_idx, width) in &opts.col_widths {
+            if width.is_finite() && width > 0.0 {
+                let c1 = col_idx + 1;
+                let c_str = int_buf.format(c1).as_bytes();
+                buf.extend_from_slice(br#"<col min=""#);
+                buf.extend_from_slice(c_str);
+                buf.extend_from_slice(br#"" max=""#);
+                buf.extend_from_slice(c_str);
+                buf.extend_from_slice(br#"" width=""#);
+                buf.extend_from_slice(flt_buf.format_finite(width).as_bytes());
+                buf.extend_from_slice(br#"" customWidth="1"/>"#);
+            }
+        }
+        buf.extend_from_slice(b"</cols>");
+    }
+
+    buf.extend_from_slice(b"<sheetData>");
+}
+
+#[inline]
+pub fn write_sheet_footer(buf: &mut Vec<u8>, auto_filter: bool, total_rows: usize, total_cols: usize) {
+    buf.extend_from_slice(b"</sheetData>");
+    if auto_filter && total_rows > 0 && total_cols > 0 {
+        let (col_b, start) = col_to_letters_buf(total_cols - 1);
+        let mut int_buf = itoa::Buffer::new();
+        buf.extend_from_slice(br#"<autoFilter ref="A1:"#);
+        buf.extend_from_slice(&col_b[start..]);
+        buf.extend_from_slice(int_buf.format(total_rows).as_bytes());
+        buf.extend_from_slice(br#""/>"#);
+    }
+    buf.extend_from_slice(b"</worksheet>");
+}
+
+#[inline]
+pub fn write_cell_date_serial(
+    buf: &mut Vec<u8>,
+    col_letters: &[u8],
+    row_str: &[u8],
+    serial: i64,
+    int_buf: &mut itoa::Buffer,
+) {
+    buf.extend_from_slice(b"<c r=\"");
+    buf.extend_from_slice(col_letters);
+    buf.extend_from_slice(row_str);
+    buf.extend_from_slice(b"\" s=\"1\"><v>");
+    buf.extend_from_slice(int_buf.format(serial).as_bytes());
+    buf.extend_from_slice(b"</v></c>");
+}
+
+#[inline]
+pub fn write_cell_datetime_serial(
+    buf: &mut Vec<u8>,
+    col_letters: &[u8],
+    row_str: &[u8],
+    serial: f64,
+    flt_buf: &mut zmij::Buffer,
+) {
+    buf.extend_from_slice(b"<c r=\"");
+    buf.extend_from_slice(col_letters);
+    buf.extend_from_slice(row_str);
+    buf.extend_from_slice(b"\" s=\"2\"><v>");
+    buf.extend_from_slice(flt_buf.format_finite(serial).as_bytes());
+    buf.extend_from_slice(b"</v></c>");
 }
 
 #[inline]
@@ -164,21 +302,31 @@ pub struct StreamingSheetState {
     compressor: StreamingCompressor,
     buf: Vec<u8>,
     next_row: usize, // 1-based Excel row number
+    max_cols_written: usize,
     col_letters: Vec<Box<[u8]>>,
     nan_policy: NanPolicy,
+    auto_filter: bool,
 }
 
 impl StreamingSheetState {
-    pub fn new(level: u32, nan_policy: NanPolicy, headers: &[String], sst: Option<&mut SstBuilder>) -> Result<Self> {
+    pub fn new(
+        level: u32,
+        nan_policy: NanPolicy,
+        opts: &SheetOptions,
+        headers: &[String],
+        sst: Option<&mut SstBuilder>,
+    ) -> Result<Self> {
         let mut buf = Vec::with_capacity(FLUSH_THRESHOLD + 4096);
-        write_sheet_header(&mut buf);
+        write_sheet_header(&mut buf, opts, None);
 
         let mut state = Self {
             compressor: StreamingCompressor::new(level),
             buf,
             next_row: 1,
+            max_cols_written: headers.len(),
             col_letters: precompute_col_letters(headers.len().max(32)),
             nan_policy,
+            auto_filter: opts.auto_filter,
         };
 
         if !headers.is_empty() {
@@ -192,6 +340,9 @@ impl StreamingSheetState {
             return Err(TurboError::value(format!(
                 "Column count {ncols} exceeds Excel limit ({MAX_COLS})"
             )));
+        }
+        if ncols > self.max_cols_written {
+            self.max_cols_written = ncols;
         }
         while self.col_letters.len() < ncols {
             let (b, start) = col_to_letters_buf(self.col_letters.len());
@@ -285,13 +436,16 @@ impl StreamingSheetState {
                 }
                 CellValue::Bool(v) => write_cell_bool(&mut self.buf, col_ref, row_str, *v),
                 CellValue::Str(s) => write_cell_str(&mut self.buf, col_ref, row_str, s, sst.as_deref_mut(), &mut cell_int_buf),
+                CellValue::Date(ser) => write_cell_date_serial(&mut self.buf, col_ref, row_str, *ser, &mut cell_int_buf),
+                CellValue::DateTime(ser) => write_cell_datetime_serial(&mut self.buf, col_ref, row_str, *ser, &mut flt_buf),
             }
         }
         self.end_row()
     }
 
     pub fn finish(mut self, path: String) -> Result<CompressedEntry> {
-        write_sheet_footer(&mut self.buf);
+        let total_rows = self.next_row.saturating_sub(1);
+        write_sheet_footer(&mut self.buf, self.auto_filter, total_rows, self.max_cols_written);
         self.compressor.write_chunk(&self.buf)?;
         self.compressor.finish(path)
     }
@@ -302,6 +456,7 @@ pub fn serialize_columnar_sheet(
     path: String,
     headers: &[String],
     columns: &[ColumnData],
+    opts: &SheetOptions,
     level: u32,
     nan_policy: NanPolicy,
     mut sst: Option<&mut SstBuilder>,
@@ -314,10 +469,10 @@ pub fn serialize_columnar_sheet(
     }
     let data_rows = columns.iter().map(ColumnData::len).max().unwrap_or(0);
     let header_rows = usize::from(!headers.is_empty());
-    if data_rows + header_rows > MAX_ROWS {
+    let total_rows = data_rows + header_rows;
+    if total_rows > MAX_ROWS {
         return Err(TurboError::value(format!(
-            "Row count {} exceeds Excel limit ({MAX_ROWS})",
-            data_rows + header_rows
+            "Row count {total_rows} exceeds Excel limit ({MAX_ROWS})"
         )));
     }
 
@@ -328,7 +483,7 @@ pub fn serialize_columnar_sheet(
     let mut cell_int_buf = itoa::Buffer::new();
     let mut flt_buf = zmij::Buffer::new();
 
-    write_sheet_header(&mut buf);
+    write_sheet_header(&mut buf, opts, Some((total_rows, total_cols)));
 
     if !headers.is_empty() {
         buf.extend_from_slice(b"<row r=\"1\">");
@@ -391,6 +546,16 @@ pub fn serialize_columnar_sheet(
                         write_cell_bool(&mut buf, col_ref, row_str, *val);
                     }
                 }
+                ColumnData::Dates(v) => {
+                    if let Some(Some(ser)) = v.get(row_idx) {
+                        write_cell_date_serial(&mut buf, col_ref, row_str, *ser, &mut cell_int_buf);
+                    }
+                }
+                ColumnData::DateTimes(v) => {
+                    if let Some(Some(ser)) = v.get(row_idx) {
+                        write_cell_datetime_serial(&mut buf, col_ref, row_str, *ser, &mut flt_buf);
+                    }
+                }
                 ColumnData::Mixed(v) => {
                     if let Some(cell) = v.get(row_idx) {
                         match cell {
@@ -405,6 +570,12 @@ pub fn serialize_columnar_sheet(
                             CellValue::Str(s) => {
                                 write_cell_str(&mut buf, col_ref, row_str, s, sst.as_deref_mut(), &mut cell_int_buf);
                             }
+                            CellValue::Date(ser) => {
+                                write_cell_date_serial(&mut buf, col_ref, row_str, *ser, &mut cell_int_buf);
+                            }
+                            CellValue::DateTime(ser) => {
+                                write_cell_datetime_serial(&mut buf, col_ref, row_str, *ser, &mut flt_buf);
+                            }
                         }
                     }
                 }
@@ -418,7 +589,7 @@ pub fn serialize_columnar_sheet(
         }
     }
 
-    write_sheet_footer(&mut buf);
+    write_sheet_footer(&mut buf, opts.auto_filter, total_rows, total_cols);
     compressor.write_chunk(&buf)?;
     compressor.finish(path)
 }

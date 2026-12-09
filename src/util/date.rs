@@ -78,6 +78,48 @@ pub fn serial_to_datetime(serial: f64, is_1904: bool) -> Option<ExcelDateTime> {
     }
 }
 
+/// Howard Hinnant's algorithm: proleptic Gregorian `(y, m, d)` -> days since 1970-01-01.
+#[inline]
+pub fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {
+    let y = y as i64 - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Convert Gregorian date/datetime to Excel 1900 serial number.
+#[inline]
+pub fn date_to_excel_serial(year: i32, month: u8, day: u8) -> i64 {
+    let unix_days = days_from_civil(year, month, day);
+    let serial = unix_days + 25_569;
+    // Account for Excel's bogus 1900-02-29 (serial 60)
+    if serial <= 60 {
+        serial - 1
+    } else {
+        serial
+    }
+}
+
+#[inline]
+pub fn datetime_to_excel_serial(
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    microsecond: u32,
+) -> f64 {
+    let days = date_to_excel_serial(year, month, day) as f64;
+    let secs =
+        hour as f64 * 3600.0 + minute as f64 * 60.0 + second as f64 + microsecond as f64 * 1e-6;
+    days + secs / 86_400.0
+}
+
 /// Howard Hinnant's algorithm: days since 1970-01-01 -> proleptic Gregorian `(y, m, d)`.
 #[inline]
 fn civil_from_days(z: i64) -> (i32, u8, u8) {
@@ -243,6 +285,22 @@ mod tests {
                 day: 10,
                 hour: 12,
                 minute: 0,
+                second: 0,
+                microsecond: 0,
+            })
+        );
+        assert_eq!(date_to_excel_serial(2026, 12, 10), 46366);
+        assert_eq!(date_to_excel_serial(1900, 1, 1), 1);
+        assert_eq!(date_to_excel_serial(1900, 3, 1), 61);
+        let ser = datetime_to_excel_serial(2026, 12, 10, 14, 30, 0, 0);
+        assert_eq!(
+            serial_to_datetime(ser, false),
+            Some(ExcelDateTime::DateTime {
+                year: 2026,
+                month: 12,
+                day: 10,
+                hour: 14,
+                minute: 30,
                 second: 0,
                 microsecond: 0,
             })

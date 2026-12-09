@@ -267,3 +267,46 @@ def test_metadata_inspection_and_column_name_projection(tmp_path: Path):
 
         with pytest.raises(ValueError, match="not found"):
             ws.read_rows(columns=["nonexistent"])
+
+
+def test_write_sheet_options_and_native_dates(tmp_path: Path):
+    out = tmp_path / "opts.xlsx"
+    d1 = dt.date(2026, 12, 10)
+    dt1 = dt.datetime(2026, 12, 10, 14, 30, 0)
+    with tx.Writer(out, native_dates=True) as wb:
+        ws = wb.add_sheet(
+            "Report",
+            headers=["date", "ts", "val"],
+            freeze_panes=(1, 1),
+            auto_filter=True,
+            col_widths=[14.0, 22.0, 10.5],
+            tab_color="#1F4E78",
+        )
+        ws.write_columns([[d1, None], [dt1, dt1], [100, 200]])
+
+        ws_hid = wb.add_sheet("HiddenLog", headers=["when", "msg"], hidden=True, auto_filter=True)
+        ws_hid.write_rows([[d1, "ok"], [dt1, "done"]])
+
+    # Verify with openpyxl (strict OOXML check)
+    owb = openpyxl.load_workbook(out)
+    ows = owb["Report"]
+    assert ows.freeze_panes == "B2"
+    assert ows.auto_filter.ref == "A1:C3"
+    assert ows.column_dimensions["A"].width == 14.0
+    assert ows.column_dimensions["B"].width == 22.0
+    assert ows.sheet_properties.tabColor.rgb == "FF1F4E78"
+    assert owb["HiddenLog"].sheet_state == "hidden"
+    assert owb["HiddenLog"].auto_filter.ref == "A1:B3"
+    assert ows["A2"].value == dt.datetime(2026, 12, 10, 0, 0)
+    assert ows["B2"].value == dt1
+
+    # Verify roundtrip with turboxlsx
+    with tx.open(out) as r:
+        assert r.sheet_states == {"Report": "visible", "HiddenLog": "hidden"}
+        assert r["Report"].shape == (3, 3)
+        rows = r["Report"].read_rows(dates=True)
+        assert rows[1] == [d1, dt1, 100]
+        assert rows[2] == [None, dt1, 200]
+        hrows = r["HiddenLog"].read_rows(dates=True)
+        assert hrows[1] == [d1, "ok"]
+        assert hrows[2] == [dt1, "done"]

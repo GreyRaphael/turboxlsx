@@ -81,13 +81,28 @@ def _populate_sheet(
     sheet_name: str,
     data: Mapping[str, Any] | Iterable[Iterable[Any]],
     headers: Sequence[str] | None,
+    *,
+    freeze_panes: tuple[int, int] | None = None,
+    auto_filter: bool = False,
+    col_widths: Sequence[float | None] | Mapping[int, float] | None = None,
 ) -> None:
     if isinstance(data, Mapping):
-        ws = wb.add_sheet(sheet_name)
+        ws = wb.add_sheet(
+            sheet_name,
+            freeze_panes=freeze_panes,
+            auto_filter=auto_filter,
+            col_widths=col_widths,
+        )
         ws.write_columns(data)
     else:
         hdrs = list(headers) if headers is not None else None
-        ws = wb.add_sheet(sheet_name, headers=hdrs)
+        ws = wb.add_sheet(
+            sheet_name,
+            headers=hdrs,
+            freeze_panes=freeze_panes,
+            auto_filter=auto_filter,
+            col_widths=col_widths,
+        )
         ws.write_rows(data)
 
 
@@ -99,19 +114,40 @@ def write(
     headers: Sequence[str] | None = None,
     compression_level: int = 1,
     shared_strings: bool = False,
+    native_dates: bool = False,
     nan_policy: str = "empty",
+    freeze_panes: tuple[int, int] | None = None,
+    auto_filter: bool = False,
+    col_widths: Sequence[float | None] | Mapping[int, float] | None = None,
 ) -> bytes | None:
     """Write rows, column dict, or multi-sheet dict to an .xlsx file (or bytes if ``target=None``)."""
     wb = Writer(
         compression_level=compression_level,
         shared_strings=shared_strings,
+        native_dates=native_dates,
         nan_policy=nan_policy,
     )
     if isinstance(data, Mapping) and _is_multi_sheet_mapping(data):
         for sheet_name, sheet_data in data.items():
-            _populate_sheet(wb, str(sheet_name), sheet_data, None)
+            _populate_sheet(
+                wb,
+                str(sheet_name),
+                sheet_data,
+                None,
+                freeze_panes=freeze_panes,
+                auto_filter=auto_filter,
+                col_widths=col_widths,
+            )
     else:
-        _populate_sheet(wb, sheet, data, headers)
+        _populate_sheet(
+            wb,
+            sheet,
+            data,
+            headers,
+            freeze_panes=freeze_panes,
+            auto_filter=auto_filter,
+            col_widths=col_widths,
+        )
 
     if target is None:
         return wb.to_bytes()

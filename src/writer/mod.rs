@@ -9,7 +9,9 @@ use crate::writer::metadata::{
     build_content_types, build_root_rels, build_shared_strings, build_styles, build_workbook,
     build_workbook_rels,
 };
-use crate::writer::xml_gen::{serialize_columnar_sheet, NanPolicy, SstBuilder, StreamingSheetState};
+use crate::writer::xml_gen::{
+    serialize_columnar_sheet, NanPolicy, SheetOptions, SstBuilder, StreamingSheetState,
+};
 use crate::zip_io::{write_zip_to_file, write_zip_to_vec, CompressedEntry};
 use rayon::prelude::*;
 use std::path::Path;
@@ -23,14 +25,16 @@ pub enum SheetMode {
 pub struct SheetBuilder {
     pub name: String,
     pub headers: Vec<String>,
+    pub options: SheetOptions,
     pub mode: SheetMode,
 }
 
 impl SheetBuilder {
-    pub fn new(name: String, headers: Vec<String>) -> Self {
+    pub fn new(name: String, headers: Vec<String>, options: SheetOptions) -> Self {
         Self {
             name,
             headers,
+            options,
             mode: SheetMode::Unset,
         }
     }
@@ -56,7 +60,7 @@ impl SheetBuilder {
         sst: Option<&mut SstBuilder>,
     ) -> Result<&mut StreamingSheetState> {
         if matches!(self.mode, SheetMode::Unset) {
-            let state = StreamingSheetState::new(level, nan_policy, &self.headers, sst)?;
+            let state = StreamingSheetState::new(level, nan_policy, &self.options, &self.headers, sst)?;
             self.mode = SheetMode::Streaming(state);
         }
         match &mut self.mode {
@@ -74,6 +78,7 @@ pub struct WorkbookWriter {
     pub sheets: Vec<SheetBuilder>,
     pub compression_level: u32,
     pub shared_strings: bool,
+    pub native_dates: bool,
     pub nan_policy: NanPolicy,
     pub sst: Option<SstBuilder>,
     pub finished: bool,
@@ -81,6 +86,15 @@ pub struct WorkbookWriter {
 
 impl WorkbookWriter {
     pub fn new(compression_level: u32, shared_strings: bool, nan_policy: NanPolicy) -> Result<Self> {
+        Self::with_options(compression_level, shared_strings, false, nan_policy)
+    }
+
+    pub fn with_options(
+        compression_level: u32,
+        shared_strings: bool,
+        native_dates: bool,
+        nan_policy: NanPolicy,
+    ) -> Result<Self> {
         if compression_level > 9 {
             return Err(TurboError::value(
                 "compression_level must be between 0 and 9",
@@ -90,6 +104,7 @@ impl WorkbookWriter {
             sheets: Vec::new(),
             compression_level,
             shared_strings,
+            native_dates,
             nan_policy,
             sst: shared_strings.then(SstBuilder::default),
             finished: false,
@@ -97,13 +112,23 @@ impl WorkbookWriter {
     }
 
     pub fn add_sheet(&mut self, name: &str, headers: Vec<String>) -> Result<usize> {
+        self.add_sheet_with_options(name, headers, SheetOptions::default())
+    }
+
+    pub fn add_sheet_with_options(
+        &mut self,
+        name: &str,
+        headers: Vec<String>,
+        options: SheetOptions,
+    ) -> Result<usize> {
         self.check_open()?;
         validate_sheet_name(name)?;
         if self.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
             return Err(TurboError::value(format!("Duplicate sheet name: '{name}'")));
         }
         let idx = self.sheets.len();
-        self.sheets.push(SheetBuilder::new(name.to_owned(), headers));
+        self.sheets
+            .push(SheetBuilder::new(name.to_owned(), headers, options));
         Ok(idx)
     }
 
@@ -157,7 +182,10 @@ impl WorkbookWriter {
         let level = self.compression_level;
         let nan_policy = self.nan_policy;
         let sheets = std::mem::take(&mut self.sheets);
-        let sheet_names: Vec<String> = sheets.iter().map(|s| s.name.clone()).collect();
+        let sheet_meta: Vec<(String, bool)> = sheets
+            .iter()
+            .map(|s| (s.name.clone(), s.options.hidden))
+            .collect();
         let sheet_count = sheets.len();
 
         let sheet_entries: Vec<CompressedEntry> = if self.shared_strings {
@@ -173,6 +201,7 @@ impl WorkbookWriter {
                             path,
                             &sheet.headers,
                             &cols,
+                            &sheet.options,
                             level,
                             nan_policy,
                             Some(sst),
@@ -181,6 +210,7 @@ impl WorkbookWriter {
                             path,
                             &sheet.headers,
                             &[],
+                            &sheet.options,
                             level,
                             nan_policy,
                             Some(sst),
@@ -197,12 +227,24 @@ impl WorkbookWriter {
                     let path = format!("xl/worksheets/sheet{}.xml", i + 1);
                     match sheet.mode {
                         SheetMode::Streaming(state) => state.finish(path),
-                        SheetMode::Columnar(cols) => {
-                            serialize_columnar_sheet(path, &sheet.headers, &cols, level, nan_policy, None)
-                        }
-                        SheetMode::Unset => {
-                            serialize_columnar_sheet(path, &sheet.headers, &[], level, nan_policy, None)
-                        }
+                        SheetMode::Columnar(cols) => serialize_columnar_sheet(
+                            path,
+                            &sheet.headers,
+                            &cols,
+                            &sheet.options,
+                            level,
+                            nan_policy,
+                            None,
+                        ),
+                        SheetMode::Unset => serialize_columnar_sheet(
+                            path,
+                            &sheet.headers,
+                            &[],
+                            &sheet.options,
+                            level,
+                            nan_policy,
+                            None,
+                        ),
                     }
                 })
                 .collect::<Result<Vec<_>>>()?
@@ -211,18 +253,33 @@ impl WorkbookWriter {
             let path = "xl/worksheets/sheet1.xml".to_owned();
             let entry = match sheet.mode {
                 SheetMode::Streaming(state) => state.finish(path)?,
-                SheetMode::Columnar(cols) => {
-                    serialize_columnar_sheet(path, &sheet.headers, &cols, level, nan_policy, None)?
-                }
-                SheetMode::Unset => {
-                    serialize_columnar_sheet(path, &sheet.headers, &[], level, nan_policy, None)?
-                }
+                SheetMode::Columnar(cols) => serialize_columnar_sheet(
+                    path,
+                    &sheet.headers,
+                    &cols,
+                    &sheet.options,
+                    level,
+                    nan_policy,
+                    None,
+                )?,
+                SheetMode::Unset => serialize_columnar_sheet(
+                    path,
+                    &sheet.headers,
+                    &[],
+                    &sheet.options,
+                    level,
+                    nan_policy,
+                    None,
+                )?,
             };
             vec![entry]
         };
 
         let has_sst = self.sst.as_ref().is_some_and(|s| !s.is_empty());
-        let name_refs: Vec<&str> = sheet_names.iter().map(String::as_str).collect();
+        let meta_refs: Vec<(&str, bool)> = sheet_meta
+            .iter()
+            .map(|(n, h)| (n.as_str(), *h))
+            .collect();
 
         let mut entries = Vec::with_capacity(5 + usize::from(has_sst) + sheet_count);
         entries.push(CompressedEntry::from_raw(
@@ -237,7 +294,7 @@ impl WorkbookWriter {
         )?);
         entries.push(CompressedEntry::from_raw(
             "xl/workbook.xml",
-            &build_workbook(&name_refs),
+            &build_workbook(&meta_refs),
             level,
         )?);
         entries.push(CompressedEntry::from_raw(
