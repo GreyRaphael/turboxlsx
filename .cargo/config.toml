@@ -1,0 +1,6 @@
+# Allow `cargo test` and `cargo build` to link cleanly on macOS when `pyo3/extension-module` is enabled.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-undefined", "-C", "link-arg=dynamic_lookup"]

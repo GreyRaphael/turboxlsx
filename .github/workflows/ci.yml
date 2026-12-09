@@ -1,0 +1,123 @@
+name: CI & Release
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-check:
+    name: Rust test & clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+      - run: cargo clippy --all-targets -- -D warnings
+
+  build-wheels:
+    name: Build & test (${{ matrix.platform.name }})
+    runs-on: ${{ matrix.platform.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64
+            manylinux: auto
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: auto
+          - name: macos-aarch64
+            os: macos-14
+            target: aarch64-apple-darwin
+            manylinux: ""
+          - name: macos-x86_64
+            os: macos-14
+            target: x86_64-apple-darwin
+            manylinux: ""
+            skip_test: true
+          - name: windows-x64
+            os: windows-latest
+            target: x64
+            manylinux: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: --release --out dist
+          manylinux: ${{ matrix.platform.manylinux }}
+          sccache: "true"
+
+      - name: Test abi3 wheel on Python 3.12
+        if: ${{ !matrix.platform.skip_test }}
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest openpyxl xlsxwriter numpy
+          python -m pip install --force-reinstall dist/*.whl
+          pytest -v -W error
+
+      - name: Test abi3 wheel on Python 3.13
+        if: ${{ !matrix.platform.skip_test }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run pytest on Python 3.13
+        if: ${{ !matrix.platform.skip_test }}
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest openpyxl xlsxwriter numpy
+          python -m pip install --force-reinstall dist/*.whl
+          pytest -v -W error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.platform.name }}
+          path: dist/*.whl
+
+  sdist:
+    name: Build sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-sdist
+          path: dist/*.tar.gz
+
+  publish:
+    name: Publish to PyPI
+    needs: [rust-check, build-wheels, sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
