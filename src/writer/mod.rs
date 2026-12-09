@@ -19,7 +19,7 @@ use std::path::Path;
 pub enum SheetMode {
     Unset,
     Columnar(Vec<ColumnData>),
-    Streaming(StreamingSheetState),
+    Streaming(Box<StreamingSheetState>),
 }
 
 pub struct SheetBuilder {
@@ -61,7 +61,7 @@ impl SheetBuilder {
     ) -> Result<&mut StreamingSheetState> {
         if matches!(self.mode, SheetMode::Unset) {
             let state = StreamingSheetState::new(level, nan_policy, &self.options, &self.headers, sst)?;
-            self.mode = SheetMode::Streaming(state);
+            self.mode = SheetMode::Streaming(Box::new(state));
         }
         match &mut self.mode {
             SheetMode::Streaming(s) => Ok(s),
